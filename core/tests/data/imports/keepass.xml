@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<KeePassFile>
+	<Meta><DatabaseName>Labo</DatabaseName><RecycleBinUUID>YmluYmluYmluYmluYmluYg==</RecycleBinUUID></Meta>
+	<Root>
+		<Group>
+			<UUID>cm9vdHJvb3Ryb290cm9vdA==</UUID><Name>Labo</Name>
+			<Entry>
+				<String><Key>Title</Key><Value>Messagerie labo</Value></String>
+				<String><Key>UserName</Key><Value>alice@example.com</Value></String>
+				<String><Key>Password</Key><Value ProtectInMemory="True">Mail-Synth-01</Value></String>
+				<String><Key>URL</Key><Value>https://mail.example.com</Value></String>
+				<String><Key>Notes</Key><Value>Compte de test</Value></String>
+				<String><Key>TimeOtp-Secret-Base32</Key><Value>JBSWY3DPEHPK3PXP</Value></String>
+				<History><Entry><String><Key>Title</Key><Value>Ancienne version</Value></String></Entry></History>
+			</Entry>
+			<Group>
+				<UUID>c2VydmV1cnNzZXJ2ZXVycw==</UUID><Name>Serveurs</Name>
+				<Entry>
+					<String><Key>Title</Key><Value>srv-lab-web</Value></String>
+					<String><Key>UserName</Key><Value>admin</Value></String>
+					<String><Key>Password</Key><Value ProtectInMemory="True">Ssh-Synth-02</Value></String>
+					<String><Key>URL</Key><Value>ssh://admin@203.0.113.10:2222</Value></String>
+					<String><Key>otp</Key><Value>otpauth://totp/Labo?secret=JBSWY3DPEHPK3PXP&amp;period=30</Value></String>
+				</Entry>
+				<Entry>
+					<String><Key>Title</Key><Value>srv-lab-ad</Value></String>
+					<String><Key>UserName</Key><Value>LAB\administrateur</Value></String>
+					<String><Key>Password</Key><Value ProtectInMemory="True">Rdp-Synth-03</Value></String>
+					<String><Key>URL</Key><Value>cmd://mstsc.exe /v:203.0.113.11</Value></String>
+				</Entry>
+			</Group>
+			<Group>
+				<UUID>YmluYmluYmluYmluYmluYg==</UUID><Name>Corbeille</Name>
+				<Entry><String><Key>Title</Key><Value>Supprimée</Value></String></Entry>
+			</Group>
+		</Group>
+		<DeletedObjects />
+	</Root>
+</KeePassFile>

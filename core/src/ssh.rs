@@ -3,12 +3,19 @@
 //! Host keys are pinned per `host:port` in a JSON file: the first key seen is
 //! recorded (trust on first use); a later change aborts the connection and is
 //! reported with both fingerprints so the user can trust the new key.
+//!
+//! Authentication tries the agent, the key, the password, then
+//! keyboard-interactive (RFC 4256): servers with MFA (`AuthenticationMethods
+//! publickey,keyboard-interactive`) answer the key with a partial success and
+//! then ask for a code, which only the user types ([`Prompter`]).
 
-use russh::client;
+use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::ChannelMsg;
+use russh::{ChannelMsg, MethodKind, MethodSet};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -32,7 +39,36 @@ pub struct Params {
     pub key_file: Option<PathBuf>,
     /// Environment sent before the shell (LANG, LC_ALL); servers often refuse it.
     pub env: Vec<(String, String)>,
+    /// Asks the user the keyboard-interactive questions (MFA code); without
+    /// it only a password question can be answered, with `password`.
+    pub prompter: Option<Prompter>,
+    /// Port forwarding run with the session (see [`crate::tunnel`]).
+    pub tunnels: crate::tunnel::Board,
+    /// Only the tunnels: no terminal is opened.
+    pub tunnels_only: bool,
 }
+
+/// One keyboard-interactive question, shown as the server sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    /// `host:port` of the connection and the user being authenticated.
+    pub host: String,
+    pub username: String,
+    /// Name and instruction of the request (often empty).
+    pub name: String,
+    pub instructions: String,
+    /// The question; `echo` false means a masked answer (code, password).
+    pub prompt: String,
+    pub echo: bool,
+    /// 1-based position of the question in its request, and their number.
+    pub index: usize,
+    pub count: usize,
+}
+
+/// Answer to a [`Prompt`]; `None` cancels the authentication. The answer is
+/// moved into the reply to the server: never stored, logged nor put in the vault.
+pub type Answer = Pin<Box<dyn Future<Output = Option<Zeroizing<String>>> + Send>>;
+pub type Prompter = Arc<dyn Fn(Prompt) -> Answer + Send + Sync>;
 
 #[derive(Debug)]
 pub enum Event {
@@ -99,6 +135,7 @@ struct Client {
     host_id: String,
     known_hosts: PathBuf,
     check: Arc<Mutex<Option<KeyCheck>>>,
+    forwards: crate::tunnel::Forwards,
 }
 
 fn load_known(path: &Path) -> BTreeMap<String, String> {
@@ -144,6 +181,20 @@ impl client::Handler for Client {
         *self.check.lock().unwrap() = Some(verdict);
         Ok(ok)
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.forwards.incoming(channel, connected_address, connected_port, reply).await;
+        Ok(())
+    }
 }
 
 /// Starts a session on `rt`; `events` is called from the runtime threads.
@@ -160,12 +211,17 @@ pub fn spawn(rt: &tokio::runtime::Handle, p: Params, events: impl Fn(Event) + Se
 
 /// Connects, checks the pinned host key and authenticates; a changed host key
 /// is also returned in `changed`.
-async fn open(p: &Params, changed: &mut Option<KeyChange>) -> Result<(client::Handle<Client>, String, bool), String> {
+async fn open(
+    p: &Params,
+    changed: &mut Option<KeyChange>,
+    forwards: crate::tunnel::Forwards,
+) -> Result<(client::Handle<Client>, String, bool), String> {
     let check = Arc::new(Mutex::new(None));
     let handler = Client {
         host_id: format!("{}:{}", p.host, p.port),
         known_hosts: p.known_hosts.clone(),
         check: check.clone(),
+        forwards,
     };
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
@@ -194,45 +250,203 @@ async fn open(p: &Params, changed: &mut Option<KeyChange>) -> Result<(client::Ha
         _ => (String::new(), false),
     };
 
-    let mut authenticated = false;
+    if let Err(e) = authenticate(&mut session, p).await {
+        let _ = session.disconnect(russh::Disconnect::ByApplication, "", "fr").await;
+        return Err(e);
+    }
+    Ok((session, fingerprint, new_key))
+}
+
+/// Methods the server still accepts, from its last refusal (`None`: not
+/// known yet, every method is worth a try).
+#[derive(Default)]
+struct Methods(Option<MethodSet>);
+
+impl Methods {
+    fn allows(&self, m: MethodKind) -> bool {
+        self.0.as_ref().is_none_or(|set| set.contains(&m))
+    }
+
+    /// Records a refusal; a partial success (key accepted, code still
+    /// required) lists the methods that remain.
+    fn refused(&mut self, r: &AuthResult) {
+        if let AuthResult::Failure { remaining_methods, .. } = r {
+            self.0 = Some(remaining_methods.clone());
+        }
+    }
+}
+
+/// Shared by every SSH connection (terminal and its SFTP channel, bulk
+/// commands): agent, key, password, then keyboard-interactive, each once,
+/// as long as the server still accepts the method.
+async fn authenticate(session: &mut client::Handle<Client>, p: &Params) -> Result<(), String> {
     let from_file = match (&p.key_file, p.private_key.as_deref().is_some_and(|k| !k.trim().is_empty())) {
         (Some(path), false) => Some(Zeroizing::new(
             std::fs::read_to_string(path).map_err(|e| format!("fichier de clé {} illisible : {e}", path.display()))?,
         )),
         _ => None,
     };
-    if p.agent {
-        authenticated = agent_auth(&mut session, &p.username).await;
-    }
-    if let Some(pem) = p
-        .private_key
-        .as_ref()
-        .or(from_file.as_ref())
-        .filter(|k| !k.trim().is_empty() && !authenticated)
-    {
-        let key = decode_private_key(pem, p.passphrase.as_deref().map(String::as_str))?;
-        let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-        authenticated = session
-            .authenticate_publickey(&p.username, key)
-            .await
-            .map_err(|e| e.to_string())?
-            .success();
-    }
-    if !authenticated {
-        if let Some(pw) = p.password.as_deref() {
-            authenticated = session
+    let mut key = match p.private_key.as_ref().or(from_file.as_ref()).filter(|k| !k.trim().is_empty()) {
+        Some(pem) => Some(decode_private_key(pem, p.passphrase.as_deref().map(String::as_str))?),
+        None => None,
+    };
+    let mut agent = p.agent;
+    let mut password = p.password.as_deref().filter(|pw| !pw.is_empty());
+    // The saved password may answer a "Password:" question unless the
+    // server already refused it (one refusal is enough for fail2ban).
+    let mut saved = password;
+    let mut interactive = true;
+    let mut methods = Methods::default();
+    let mut refusal = None;
+    loop {
+        if agent && methods.allows(MethodKind::PublicKey) {
+            agent = false;
+            match agent_auth(session, &p.username).await {
+                Some(r) if r.success() => return Ok(()),
+                Some(r) => methods.refused(&r),
+                None => {}
+            }
+        } else if let Some(key) = key.take_if(|_| methods.allows(MethodKind::PublicKey)) {
+            let key = Arc::new(key);
+            let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
+            let r = session
+                .authenticate_publickey(&p.username, PrivateKeyWithHashAlg::new(key, hash))
+                .await
+                .map_err(|e| e.to_string())?;
+            if r.success() {
+                return Ok(());
+            }
+            methods.refused(&r);
+        } else if methods.0.is_none() {
+            // Nothing tried yet: learn the methods (`none`, not counted as a
+            // failure by OpenSSH) before sending a password.
+            let r = session.authenticate_none(p.username.as_str()).await.map_err(|e| e.to_string())?;
+            if r.success() {
+                return Ok(());
+            }
+            methods.0 = Some(MethodSet::empty());
+            methods.refused(&r);
+        } else if let Some(pw) = password.take_if(|_| methods.allows(MethodKind::Password)) {
+            let r = session
                 .authenticate_password(&p.username, pw.as_str())
                 .await
-                .map_err(|e| e.to_string())?
-                .success();
+                .map_err(|e| e.to_string())?;
+            if r.success() {
+                return Ok(());
+            }
+            methods.refused(&r);
+            if !matches!(r, AuthResult::Failure { partial_success: true, .. }) && methods.allows(MethodKind::Password) {
+                // Checked and refused (not merely an unsupported method).
+                saved = None;
+            }
+        } else if interactive && methods.allows(MethodKind::KeyboardInteractive) && (p.prompter.is_some() || saved.is_some()) {
+            interactive = false;
+            match keyboard_interactive(session, p, saved).await? {
+                None => return Ok(()),
+                Some((r, why)) => {
+                    refusal = why;
+                    methods.refused(&r);
+                }
+            }
+        } else {
+            return Err(refusal.unwrap_or_else(|| format!("authentification refusée pour « {} »", p.username)));
         }
     }
-    if !authenticated {
-        return Err(format!("authentification refusée pour « {} »", p.username));
-    }
+}
 
-    Ok((session, fingerprint, new_key))
+/// A question that the saved password answers ("Password:", "Mot de passe :"),
+/// never a code, a PIN or a new password.
+fn asks_password(prompt: &str) -> bool {
+    let q = prompt.to_lowercase();
+    (q.contains("password") || q.contains("mot de passe") || q.contains("passwort"))
+        && ![
+            "code", "otp", "token", "one-time", "pin", "new", "nouveau", "retype", "confirm", "verif", "vérif",
+        ]
+        .iter()
+        .any(|w| q.contains(w))
+}
+
+/// Keyboard-interactive exchange: answers every information request (none,
+/// one or several questions) until the server decides. `Ok(None)` is a
+/// success; a refusal comes with its message when the answers were refused.
+async fn keyboard_interactive(
+    session: &mut client::Handle<Client>,
+    p: &Params,
+    mut saved: Option<&String>,
+) -> Result<Option<(AuthResult, Option<String>)>, String> {
+    let host = format!("{}:{}", p.host, p.port);
+    let lost = |e: russh::Error| format!("connexion perdue pendant l'authentification : {e}");
+    let mut reply = session
+        .authenticate_keyboard_interactive_start(p.username.as_str(), None)
+        .await
+        .map_err(lost)?;
+    let (mut typed_code, mut typed_password, mut used_saved) = (false, false, false);
+    for _ in 0..32 {
+        let (name, instructions, prompts) = match reply {
+            KeyboardInteractiveAuthResponse::Success => return Ok(None),
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                let why = (!partial_success).then(|| {
+                    let what = match (typed_code, typed_password || used_saved) {
+                        (true, _) => "code refusé",
+                        (false, true) => "mot de passe refusé",
+                        (false, false) => "authentification refusée",
+                    };
+                    format!("{what} pour « {} »", p.username)
+                });
+                let r = AuthResult::Failure {
+                    remaining_methods,
+                    partial_success,
+                };
+                return Ok(Some((r, why)));
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => (name, instructions, prompts),
+        };
+        let mut answers = Vec::with_capacity(prompts.len());
+        for (i, q) in prompts.iter().enumerate() {
+            if let Some(pw) = saved.filter(|_| !q.echo && asks_password(&q.prompt)) {
+                // Once only: asked again, the password was wrong.
+                saved = None;
+                used_saved = true;
+                answers.push(pw.as_str().to_owned());
+                continue;
+            }
+            let Some(ask) = &p.prompter else {
+                return Err(format!(
+                    "le serveur demande « {} » : saisie interactive impossible ici",
+                    q.prompt.trim()
+                ));
+            };
+            let question = Prompt {
+                host: host.clone(),
+                username: p.username.clone(),
+                name: name.clone(),
+                instructions: instructions.clone(),
+                prompt: q.prompt.clone(),
+                echo: q.echo,
+                index: i + 1,
+                count: prompts.len(),
+            };
+            let Some(mut answer) = ask(question).await else {
+                return Err("authentification annulée".into());
+            };
+            if asks_password(&q.prompt) {
+                typed_password = true;
+            } else {
+                typed_code = true;
+            }
+            // Moved, not copied: the zeroized buffer is left empty.
+            answers.push(std::mem::take(&mut *answer));
+        }
+        reply = session.authenticate_keyboard_interactive_respond(answers).await.map_err(lost)?;
+    }
+    Err("le serveur pose trop de questions : authentification abandonnée".into())
 }
 
 /// Uses the same decoder for the vault editor and for SSH authentication.
@@ -240,55 +454,106 @@ pub fn decode_private_key(key: &str, passphrase: Option<&str>) -> Result<russh::
     russh::keys::decode_secret_key(key, passphrase.filter(|s| !s.is_empty())).map_err(|e| format!("clé privée illisible : {e}"))
 }
 
-/// Tries every key of the local SSH agent; errors only mean "not authenticated".
-async fn agent_auth(session: &mut client::Handle<Client>, user: &str) -> bool {
+/// Tries the keys of the local SSH agent: the answer to the last attempt, a
+/// success or a partial success (code still required) ending the search;
+/// errors only mean "not authenticated".
+async fn agent_auth(session: &mut client::Handle<Client>, user: &str) -> Option<AuthResult> {
     #[cfg(windows)]
     {
         use russh::keys::agent::client::AgentClient;
+        let mut last = None;
         if let Ok(mut agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
-            if agent_try(session, user, &mut agent).await {
-                return true;
+            last = agent_try(session, user, &mut agent).await;
+            if last.as_ref().is_some_and(accepted) {
+                return last;
             }
         }
         if let Ok(mut agent) = AgentClient::connect_pageant().await {
-            return agent_try(session, user, &mut agent).await;
+            return agent_try(session, user, &mut agent).await.or(last);
         }
-        false
+        last
     }
     #[cfg(not(windows))]
     {
         match russh::keys::agent::client::AgentClient::connect_env().await {
             Ok(mut agent) => agent_try(session, user, &mut agent).await,
-            Err(_) => false,
+            Err(_) => None,
         }
     }
 }
 
-async fn agent_try<S>(session: &mut client::Handle<Client>, user: &str, agent: &mut russh::keys::agent::client::AgentClient<S>) -> bool
+/// Success, or partial success: the key was accepted.
+fn accepted(r: &AuthResult) -> bool {
+    matches!(r, AuthResult::Success | AuthResult::Failure { partial_success: true, .. })
+}
+
+async fn agent_try<S>(
+    session: &mut client::Handle<Client>,
+    user: &str,
+    agent: &mut russh::keys::agent::client::AgentClient<S>,
+) -> Option<AuthResult>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use russh::keys::agent::AgentIdentity;
-    let Ok(ids) = agent.request_identities().await else { return false };
+    let ids = agent.request_identities().await.ok()?;
     let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
+    let mut last = None;
     for id in ids {
         let AgentIdentity::PublicKey { key, .. } = id else { continue };
         if let Ok(r) = session.authenticate_publickey_with(user, key, hash, agent).await {
-            if r.success() {
-                return true;
+            if accepted(&r) {
+                return Some(r);
             }
+            last = Some(r);
         }
     }
-    false
+    last
 }
 
 async fn run(p: Params, mut rx: mpsc::UnboundedReceiver<Input>, events: impl Fn(Event)) -> Result<(), String> {
     let mut changed = None;
-    let opened = open(&p, &mut changed).await;
+    // Closing the tab while a code is asked abandons the connection (the
+    // pending question is dropped); other early inputs are replayed.
+    let mut early = Vec::new();
+    let forwards = crate::tunnel::Forwards::default();
+    let opened = {
+        let open = open(&p, &mut changed, forwards.clone());
+        tokio::pin!(open);
+        loop {
+            tokio::select! {
+                r = &mut open => break Some(r),
+                input = rx.recv() => match input {
+                    Some(Input::Close) | None => break None,
+                    Some(other) => early.push(other),
+                },
+            }
+        }
+    };
     if let Some(k) = changed {
         events(Event::KeyChanged(k));
     }
+    let Some(opened) = opened else { return Ok(()) };
     let (session, fingerprint, new_key) = opened?;
+    let session = Arc::new(session);
+    if p.tunnels_only {
+        events(Event::Connected { fingerprint, new_key });
+        let tunnels = crate::tunnel::run(session.clone(), forwards, p.tunnels.clone());
+        let result = loop {
+            tokio::select! {
+                input = rx.recv() => if matches!(input, Some(Input::Close) | None) {
+                    break Ok(());
+                },
+                // No channel tells that the connection is gone.
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => if session.is_closed() {
+                    break Err("connexion SSH perdue".into());
+                },
+            }
+        };
+        tunnels.close().await;
+        let _ = session.disconnect(russh::Disconnect::ByApplication, "", "fr").await;
+        return result;
+    }
     let mut channel = session.channel_open_session().await.map_err(|e| e.to_string())?;
     channel
         .request_pty(false, "xterm-256color", p.cols.into(), p.rows.into(), 0, 0, &[])
@@ -299,23 +564,40 @@ async fn run(p: Params, mut rx: mpsc::UnboundedReceiver<Input>, events: impl Fn(
     }
     channel.request_shell(false).await.map_err(|e| e.to_string())?;
     events(Event::Connected { fingerprint, new_key });
+    let tunnels = crate::tunnel::run(session.clone(), forwards, p.tunnels.clone());
 
+    let mut early = early.into_iter();
     loop {
-        tokio::select! {
-            msg = channel.wait() => match msg {
-                Some(ChannelMsg::Data { data }) => events(Event::Data(data.to_vec())),
-                Some(ChannelMsg::ExtendedData { data, .. }) => events(Event::Data(data.to_vec())),
-                Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                _ => {}
+        let input = match early.next() {
+            Some(input) => Some(input),
+            None => tokio::select! {
+                msg = channel.wait() => {
+                    match msg {
+                        Some(ChannelMsg::Data { data }) => events(Event::Data(data.to_vec())),
+                        Some(ChannelMsg::ExtendedData { data, .. }) => events(Event::Data(data.to_vec())),
+                        Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                        _ => {}
+                    }
+                    continue;
+                }
+                input = rx.recv() => input,
             },
-            input = rx.recv() => match input {
-                Some(Input::Data(bytes)) => channel.data(&bytes[..]).await.map_err(|e| e.to_string())?,
-                Some(Input::Resize(c, r)) => { let _ = channel.window_change(c.into(), r.into(), 0, 0).await; }
-                Some(Input::OpenSftp(reply)) => { let _ = reply.send(open_sftp(&session).await); }
-                Some(Input::Close) | None => { let _ = channel.close().await; break; }
-            },
+        };
+        match input {
+            Some(Input::Data(bytes)) => channel.data(&bytes[..]).await.map_err(|e| e.to_string())?,
+            Some(Input::Resize(c, r)) => {
+                let _ = channel.window_change(c.into(), r.into(), 0, 0).await;
+            }
+            Some(Input::OpenSftp(reply)) => {
+                let _ = reply.send(open_sftp(&session).await);
+            }
+            Some(Input::Close) | None => {
+                let _ = channel.close().await;
+                break;
+            }
         }
     }
+    tunnels.close().await;
     let _ = session.disconnect(russh::Disconnect::ByApplication, "", "fr").await;
     Ok(())
 }
@@ -354,7 +636,7 @@ pub struct ExecOutput {
 /// Runs `command` without a terminal; stdout and stderr are merged and kept
 /// up to `max_output` bytes. `stdin` is written first (sudo password).
 pub async fn exec(p: &Params, command: &str, stdin: Option<Zeroizing<String>>, max_output: usize) -> Result<ExecOutput, String> {
-    let (session, fingerprint, new_key) = open(p, &mut None).await?;
+    let (session, fingerprint, new_key) = open(p, &mut None, Default::default()).await?;
     let mut channel = session.channel_open_session().await.map_err(|e| e.to_string())?;
     channel.exec(true, command).await.map_err(|e| e.to_string())?;
     if let Some(input) = stdin {
@@ -393,6 +675,24 @@ mod tests {
     use super::*;
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILQVkpVq0hrQctVoP4nMSPXxTz0apeHg3cgscn6o92Q+";
+
+    #[test]
+    fn password_questions() {
+        for q in ["Password: ", "(test@example.test) Password:", "Mot de passe : ", "Passwort:"] {
+            assert!(asks_password(q), "{q}");
+        }
+        for q in [
+            "Code privacyIDEA (TOTP) : ",
+            "One-time password: ",
+            "Password + OTP: ",
+            "New password: ",
+            "Retype new password: ",
+            "PIN: ",
+            "Verification code: ",
+        ] {
+            assert!(!asks_password(q), "{q}");
+        }
+    }
 
     #[test]
     fn trust_new_key() {

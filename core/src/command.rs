@@ -29,6 +29,12 @@ pub struct SavedCommand {
     pub name: String,
     pub command: String,
     pub sudo: bool,
+    /// Snippet fields (see [`crate::snippets`]); absent on older servers.
+    pub description: String,
+    pub category: String,
+    /// Enter is sent after the text.
+    pub enter: bool,
+    pub shortcut: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -52,6 +58,9 @@ pub struct Options {
     pub sudo: bool,
     pub timeout: Duration,
     pub concurrency: usize,
+    /// Asks the keyboard-interactive questions (MFA code) of each server; the
+    /// per-server timeout stands still while a question waits for the user.
+    pub prompter: Option<ssh::Prompter>,
 }
 
 pub fn shell_quote(s: &str) -> String {
@@ -126,6 +135,46 @@ fn params(
     })
 }
 
+/// Time spent in questions so far, and whether one waits for the user now.
+type Pause = (Duration, bool);
+
+/// Per-server timeout that stands still while a question (MFA code) waits
+/// for the user, so that queued dialogs do not eat the time of the command.
+async fn deadline(timeout: Duration, mut paused: tokio::sync::watch::Receiver<Pause>) {
+    let start = tokio::time::Instant::now();
+    loop {
+        let (spent, waiting) = *paused.borrow_and_update();
+        if waiting {
+            if paused.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            continue;
+        }
+        let due = start + timeout + spent;
+        tokio::select! {
+            _ = tokio::time::sleep_until(due) => return,
+            changed = paused.changed() => if changed.is_err() {
+                return tokio::time::sleep_until(due).await;
+            },
+        }
+    }
+}
+
+/// `ask`, reporting to [`deadline`] how long each question waited.
+fn pausing(ask: ssh::Prompter, paused: tokio::sync::watch::Sender<Pause>) -> ssh::Prompter {
+    let paused = Arc::new(paused);
+    Arc::new(move |prompt| {
+        let (answer, paused) = (ask(prompt), paused.clone());
+        Box::pin(async move {
+            let since = Instant::now();
+            paused.send_modify(|p| p.1 = true);
+            let r = answer.await;
+            paused.send_modify(|p| *p = (p.0 + since.elapsed(), false));
+            r
+        })
+    })
+}
+
 pub fn address(e: &Entry) -> String {
     format!("{}:{}", e.host.trim(), if e.port == 0 { 22 } else { e.port })
 }
@@ -169,11 +218,13 @@ pub fn run(
     }
     drop(cache);
     let sem = Arc::new(tokio::sync::Semaphore::new(opt.concurrency.clamp(1, 32)));
-    let (command, sudo, timeout) = (opt.command.clone(), opt.sudo, opt.timeout);
+    let (command, sudo, timeout, prompter) = (opt.command.clone(), opt.sudo, opt.timeout, opt.prompter.clone());
     rt.block_on(async move {
         let mut set = tokio::task::JoinSet::new();
-        for (i, base, p) in jobs {
+        for (i, base, mut p) in jobs {
             let (sem, update, command, mut cancel) = (sem.clone(), update.clone(), command.clone(), cancel.clone());
+            let (paused, waiting) = tokio::sync::watch::channel((Duration::ZERO, false));
+            p.prompter = prompter.clone().map(|ask| pausing(ask, paused));
             set.spawn(async move {
                 let _permit = tokio::select! {
                     permit = sem.acquire_owned() => permit.ok(),
@@ -203,7 +254,8 @@ pub fn run(
                     None
                 };
                 let outcome = tokio::select! {
-                    r = tokio::time::timeout(timeout, ssh::exec(&p, &line, stdin, MAX_OUTPUT)) => Some(r),
+                    r = ssh::exec(&p, &line, stdin, MAX_OUTPUT) => Some(Ok(r)),
+                    _ = deadline(timeout, waiting) => Some(Err(())),
                     _ = cancel.wait_for(|c| *c) => None,
                 };
                 let mut r = RunResult {
@@ -241,6 +293,50 @@ mod tests {
     }
 
     #[test]
+    fn timeout_stands_still_during_questions() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let slow: ssh::Prompter = Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Some(Zeroizing::new("123456".to_string()))
+            })
+        });
+        let question = ssh::Prompt {
+            host: "example.test:22".into(),
+            username: "test".into(),
+            name: String::new(),
+            instructions: String::new(),
+            prompt: "Code : ".into(),
+            echo: false,
+            index: 1,
+            count: 1,
+        };
+        // 100 ms of work + 400 ms of question + 100 ms of work, 300 ms allowed.
+        let finished = rt.block_on(async {
+            let (paused, waiting) = tokio::sync::watch::channel((Duration::ZERO, false));
+            let ask = pausing(slow.clone(), paused);
+            tokio::select! {
+                _ = deadline(Duration::from_millis(300), waiting) => false,
+                _ = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert!(ask(question.clone()).await.is_some());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                } => true,
+            }
+        });
+        assert!(finished);
+        // Without question the same budget is exceeded.
+        let finished = rt.block_on(async {
+            let (_paused, waiting) = tokio::sync::watch::channel((Duration::ZERO, false));
+            tokio::select! {
+                _ = deadline(Duration::from_millis(300), waiting) => false,
+                _ = tokio::time::sleep(Duration::from_millis(600)) => true,
+            }
+        });
+        assert!(!finished);
+    }
+
+    #[test]
     fn unresolved_targets_fail_fast() {
         let dir = tempfile::tempdir().unwrap();
         let src = crate::LocalSource::create(&dir.path().join("c.db"), "mot de passe maître").unwrap();
@@ -257,6 +353,7 @@ mod tests {
             sudo: false,
             timeout: Duration::from_secs(1),
             concurrency: 4,
+            prompter: None,
         };
         run(
             rt.handle(),

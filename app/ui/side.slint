@@ -1,0 +1,52 @@
+// Side panel at the right of the sessions: command snippets, SSH tunnels.
+import { Theme, SideButton } from "common.slint";
+import { SnippetPanel } from "snippets.slint";
+import { TunnelPanel } from "tunnels.slint";
+
+export global Side {
+    // 0 closed, 1 snippets, 2 tunnels.
+    in-out property <int> page;
+}
+
+component PageTab inherits Rectangle {
+    in property <string> label;
+    in property <int> page;
+    width: t.preferred-width + 24px;
+    background: Side.page == root.page ? Theme.bg-panel : transparent;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-action-default => { Side.page = root.page; }
+    t := Text {
+        text: root.label;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: Side.page == root.page || ta.has-hover ? Theme.text : Theme.muted;
+    }
+    ta := TouchArea { clicked => { Side.page = root.page; } }
+    Rectangle { y: parent.height - 2px; height: 2px; background: Side.page == root.page ? Theme.accent : transparent; }
+}
+
+export component SidePanel inherits Rectangle {
+    in property <bool> ssh-active;
+    background: Theme.bg-panel;
+    Rectangle { x: 0; width: 1px; background: Theme.border; }
+    VerticalLayout {
+        padding-left: 1px;
+        Rectangle {
+            height: 32px;
+            background: Theme.bg-title;
+            HorizontalLayout {
+                padding-right: 4px;
+                PageTab { label: "Extraits"; page: 1; }
+                PageTab { label: "Tunnels"; page: 2; }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    SideButton { icon: @image-url("icons/x.svg"); label: "Fermer le panneau"; tint: Theme.muted; clicked => { Side.page = 0; } }
+                }
+            }
+        }
+        if Side.page == 1: SnippetPanel { vertical-stretch: 1; ssh-active: root.ssh-active; }
+        if Side.page == 2: TunnelPanel { vertical-stretch: 1; }
+    }
+}

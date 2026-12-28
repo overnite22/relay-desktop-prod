@@ -334,15 +334,25 @@ pub fn parse(data: &[u8]) -> Result<ImportPlan> {
 
 /// Creates the plan under a new root folder (same rules as the server).
 pub fn apply(src: &dyn DataSource, p: &ImportPlan, opt: &ImportOptions) -> Result<ImportResult> {
+    let default_root = format!(
+        "Import {}",
+        crate::imports::label(if p.format.is_empty() { "rdm" } else { &p.format })
+    );
     let root_name = if opt.root.trim().is_empty() {
-        "Import RDM"
+        default_root.as_str()
     } else {
         opt.root.trim()
     };
-    let root = src.save_folder(&Folder {
-        name: root_name.into(),
-        ..Default::default()
-    })?;
+    // The root folder is only created when it receives something: a password
+    // manager import may only create credentials.
+    let root = if p.folders.is_empty() && p.entries.is_empty() {
+        Folder::default()
+    } else {
+        src.save_folder(&Folder {
+            name: root_name.into(),
+            ..Default::default()
+        })?
+    };
     let mut res = ImportResult {
         root_id: root.id.clone(),
         ..Default::default()
@@ -374,14 +384,25 @@ pub fn apply(src: &dyn DataSource, p: &ImportPlan, opt: &ImportOptions) -> Resul
     let mut cred_ids: HashMap<String, String> = HashMap::new();
     for c in &p.credentials {
         let input = CredentialInput {
-            name: c.name.clone(),
+            name: if c.grouped {
+                std::iter::once(root_name)
+                    .chain(c.path.iter().map(String::as_str))
+                    .chain(std::iter::once(c.name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            } else {
+                c.name.clone()
+            },
             username: c.username.clone(),
             domain: c.domain.clone(),
             notes: if c.encrypted_secret {
-                "Importé depuis RDM : mot de passe à ressaisir.".into()
+                format!("{}\n\nImporté depuis RDM : mot de passe à ressaisir.", c.notes)
+                    .trim()
+                    .to_string()
             } else {
-                String::new()
+                c.notes.clone()
             },
+            totp: Some(c.totp.clone()).filter(|s| !s.is_empty()),
             password: Some(c.password.clone()).filter(|s| !s.is_empty()),
             private_key: Some(c.private_key.clone()).filter(|s| !s.is_empty()),
             ..Default::default()

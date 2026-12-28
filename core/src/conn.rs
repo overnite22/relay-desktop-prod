@@ -546,6 +546,17 @@ impl PixelLayout {
     }
 }
 
+/// The server refused saved credentials and wants them typed at each
+/// connection (policy "Always prompt for password upon connection",
+/// ERRINFO_SERVER_FRESH_CREDENTIALS_REQUIRED).
+pub fn rdp_fresh_credentials_required(disc: i32, ext: i32) -> bool {
+    ext == 10 || disc == 8455
+}
+
+/// Banner of a tab closed because the server only accepts typed passwords.
+pub const RDP_TYPED_TEXT: &str = "Ce serveur refuse les mots de passe enregistrés (stratégie Windows « Toujours \
+     demander le mot de passe ») : vos identifiants ne sont pas en cause, le mot de passe doit être saisi à la main.";
+
 /// Readable reason of an RDP disconnection (`discReason` of the
 /// `OnDisconnected` event, `ExtendedDisconnectReason` of the control).
 /// `None`: normal end of session, or a code this table does not know (the
@@ -559,7 +570,7 @@ pub fn rdp_disconnect_text(disc: i32, ext: i32) -> Option<String> {
         7 => Some("connexion refusée par le serveur"),
         8 => Some("connexion refusée par le serveur (FIPS)"),
         9 => Some("droits insuffisants sur le serveur"),
-        10 => Some("le serveur exige de ressaisir les identifiants"),
+        10 => Some("le mot de passe enregistré est refusé : la stratégie du serveur « Toujours demander le mot de passe lors de la connexion » impose de le saisir (Reconnecter, puis le taper à l’invite)"),
         11 => Some("déconnexion demandée par l'utilisateur distant"),
         12 => Some("fermeture de session par l'utilisateur"),
         256..=271 => Some("erreur de licence Bureau à distance"),
@@ -584,7 +595,7 @@ pub fn rdp_disconnect_text(disc: i32, ext: i32) -> Option<String> {
         3591 => Some("compte utilisateur expiré"),
         3847 => Some("mot de passe expiré"),
         4615 => Some("le mot de passe doit être changé avant la première connexion"),
-        8455 => Some("le serveur exige de ressaisir les identifiants"),
+        8455 => Some("le mot de passe enregistré est refusé : la stratégie du serveur « Toujours demander le mot de passe lors de la connexion » impose de le saisir (Reconnecter, puis le taper à l’invite)"),
         _ => None,
     };
     match (disc_text, ext_text) {
@@ -759,11 +770,16 @@ mod tests {
         );
         assert_eq!(rdp_disconnect_text(2055, 0).as_deref(), Some("Déconnecté : identifiants refusés"));
         for (disc, ext) in [(3, 10), (8455, 0)] {
-            assert_eq!(
-                rdp_disconnect_text(disc, ext).as_deref(),
-                Some("Déconnecté : le serveur exige de ressaisir les identifiants")
+            assert!(rdp_fresh_credentials_required(disc, ext));
+            let text = rdp_disconnect_text(disc, ext).unwrap();
+            assert!(text.contains("mot de passe enregistré est refusé"), "{text}");
+            assert!(
+                text.contains("« Toujours demander le mot de passe lors de la connexion »"),
+                "{text}"
             );
         }
+        assert!(!rdp_fresh_credentials_required(2055, 0));
+        assert!(!rdp_fresh_credentials_required(3, 0));
         assert_eq!(rdp_disconnect_text(99999, 0), None);
     }
 }

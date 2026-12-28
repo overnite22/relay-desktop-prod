@@ -15,9 +15,16 @@ pub struct ServerSource {
     token: Zeroizing<String>,
     agent: ureq::Agent,
     user: String,
+    /// Functions announced by `/api/me` (empty on older servers).
+    features: Vec<String>,
 }
 
-fn seg(id: &str) -> String {
+#[derive(serde::Deserialize)]
+struct Revealed {
+    value: String,
+}
+
+pub(crate) fn seg(id: &str) -> String {
     url::form_urlencoded::byte_serialize(id.as_bytes()).collect()
 }
 
@@ -40,12 +47,16 @@ impl ServerSource {
             token: Zeroizing::new(token.to_owned()),
             agent,
             user: String::new(),
+            features: Vec::new(),
         };
         #[derive(serde::Deserialize)]
         struct Me {
             user: String,
+            #[serde(default)]
+            features: Vec<String>,
         }
-        s.user = s.call::<Me>("GET", "/api/me", None::<&()>)?.user;
+        let me = s.call::<Me>("GET", "/api/me", None::<&()>)?;
+        (s.user, s.features) = (me.user, me.features);
         Ok(s)
     }
 
@@ -53,17 +64,21 @@ impl ServerSource {
         &self.user
     }
 
+    pub(crate) fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().any(|f| f == name)
+    }
+
     pub fn server(&self) -> &str {
         &self.base
     }
 
-    fn call<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<&impl Serialize>) -> Result<T> {
+    pub(crate) fn call<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<&impl Serialize>) -> Result<T> {
         let text = self.send(method, path, body)?;
         let text = if text.trim().is_empty() { "null" } else { text.as_str() };
         serde_json::from_str(text).map_err(|e| Error::Server(format!("réponse illisible du serveur : {e}")))
     }
 
-    fn send(&self, method: &str, path: &str, body: Option<&impl Serialize>) -> Result<String> {
+    pub(crate) fn send(&self, method: &str, path: &str, body: Option<&impl Serialize>) -> Result<String> {
         let body = match body {
             Some(b) => Some((
                 serde_json::to_vec(b).map_err(|e| Error::Invalid(e.to_string()))?,
@@ -73,6 +88,29 @@ impl ServerSource {
         };
         let bytes = self.raw(method, path, body, &[])?;
         String::from_utf8(bytes).map_err(|e| Error::Server(format!("réponse illisible du serveur : {e}")))
+    }
+
+    /// `POST /api/import/{format}/{step}`: analysis options in the query, the
+    /// mRemoteNG master password in a header (never in the URL).
+    fn import_call(&self, step: &str, data: &[u8], opt: &ImportOptions, extra: &str) -> Result<Vec<u8>> {
+        let format = if opt.format.is_empty() { "rdm" } else { opt.format.as_str() };
+        let mut path = format!("/api/import/{}/{step}?link={}", seg(format), if opt.link { "1" } else { "0" });
+        if !opt.separator.is_empty() {
+            path.push_str(&format!("&sep={}", seg(&opt.separator)));
+        }
+        if !opt.header.is_empty() {
+            path.push_str(&format!("&header={}", seg(&opt.header)));
+        }
+        if let Some(m) = &opt.mapping {
+            path.push_str(&format!("&map={}", seg(&m.join(","))));
+        }
+        path.push_str(extra);
+        let headers: Vec<(&str, &str)> = if opt.password.is_empty() {
+            vec![]
+        } else {
+            vec![("X-Relay-Import-Password", opt.password.as_str())]
+        };
+        self.raw("POST", &path, Some((data.to_vec(), "application/octet-stream")), &headers)
     }
 
     /// Sends an optional body with its content type and returns the raw response.
@@ -143,7 +181,11 @@ impl DataSource for ServerSource {
     }
 
     fn save_folder(&self, f: &Folder) -> Result<Folder> {
-        let body = serde_json::json!({ "name": f.name.trim(), "parentId": f.parent_id });
+        // Omitted when empty: older servers refuse the field; absent keeps it.
+        let mut body = serde_json::json!({ "name": f.name.trim(), "parentId": f.parent_id });
+        if !f.settings.is_empty() {
+            body["settings"] = serde_json::Value::Object(f.settings.clone());
+        }
         if f.id.is_empty() {
             self.call("POST", "/api/folders", Some(&body))
         } else {
@@ -181,6 +223,31 @@ impl DataSource for ServerSource {
 
     fn delete_credential(&self, id: &str) -> Result<()> {
         self.send("DELETE", &format!("/api/credentials/{}", seg(id)), None::<&()>)
+            .map(|_| ())
+    }
+
+    fn credential_history(&self, id: &str) -> Result<Vec<crate::CredentialVersion>> {
+        match self.call::<Option<Vec<_>>>("GET", &format!("/api/credentials/{}/history", seg(id)), None::<&()>) {
+            Err(Error::NotFound) => Err(Error::Server(
+                "historique indisponible : identifiant supprimé, ou serveur Relay à mettre à jour".into(),
+            )),
+            r => r.map(Option::unwrap_or_default),
+        }
+    }
+
+    fn reveal_version(&self, id: &str, version: &str, field: SecretField) -> Result<String> {
+        let path = format!("/api/credentials/{}/history/{}/reveal", seg(id), seg(version));
+        let body = serde_json::json!({ "field": field.as_str() });
+        self.call::<Revealed>("POST", &path, Some(&body)).map(|v| v.value)
+    }
+
+    fn restore_credential_version(&self, id: &str, version: &str) -> Result<Credential> {
+        let path = format!("/api/credentials/{}/history/{}/restore", seg(id), seg(version));
+        self.call("POST", &path, None::<&()>)
+    }
+
+    fn purge_history(&self, id: &str) -> Result<()> {
+        self.send("DELETE", &format!("/api/credentials/{}/history", seg(id)), None::<&()>)
             .map(|_| ())
     }
 
@@ -244,11 +311,29 @@ impl DataSource for ServerSource {
     }
 
     fn save_command(&self, c: &SavedCommand) -> Result<SavedCommand> {
-        let body = serde_json::json!({ "name": c.name.trim(), "command": c.command, "sudo": c.sudo });
-        if c.id.is_empty() {
-            self.call("POST", "/api/commands/saved", Some(&body))
+        let base = serde_json::json!({ "name": c.name.trim(), "command": c.command, "sudo": c.sudo });
+        let mut full = base.clone();
+        full["description"] = c.description.as_str().into();
+        full["category"] = c.category.as_str().into();
+        full["enter"] = c.enter.into();
+        full["shortcut"] = c.shortcut.as_str().into();
+        let (method, path) = if c.id.is_empty() {
+            ("POST", "/api/commands/saved".to_owned())
         } else {
-            self.call("PUT", &format!("/api/commands/saved/{}", seg(&c.id)), Some(&body))
+            ("PUT", format!("/api/commands/saved/{}", seg(&c.id)))
+        };
+        match self.call(method, &path, Some(&full)) {
+            // Servers without snippets refuse the fields they do not know.
+            Err(Error::Server(m)) if m.contains("unknown field") => {
+                if c.description.is_empty() && c.category.is_empty() && !c.enter && c.shortcut.is_empty() {
+                    return self.call(method, &path, Some(&base));
+                }
+                Err(Error::Server(
+                    "ce serveur Relay est trop ancien pour les extraits (catégorie, description, Entrée, raccourci) : mettez-le à jour"
+                        .into(),
+                ))
+            }
+            r => r,
         }
     }
 
@@ -307,20 +392,31 @@ impl DataSource for ServerSource {
         self.call("POST", &format!("/api/entries/{}/merge", seg(keep)), Some(&body))
     }
 
-    fn import_preview(&self, data: &[u8]) -> Result<ImportPlan> {
-        let bytes = self.raw("POST", "/api/import/rdm/preview", Some((data.to_vec(), "application/xml")), &[])?;
+    fn import_preview(&self, data: &[u8], opt: &ImportOptions) -> Result<ImportPlan> {
+        let bytes = self.import_call("preview", data, opt, "")?;
         serde_json::from_slice(&bytes).map_err(|e| Error::Server(format!("réponse illisible du serveur : {e}")))
     }
 
     fn import_apply(&self, data: &[u8], opt: &ImportOptions) -> Result<ImportResult> {
-        let path = format!(
-            "/api/import/rdm/apply?folder={}&sshDefault={}&rdpDefault={}",
+        let extra = format!(
+            "&folder={}&sshDefault={}&rdpDefault={}",
             seg(&opt.root),
             seg(&opt.ssh_default),
             seg(&opt.rdp_default)
         );
-        let bytes = self.raw("POST", &path, Some((data.to_vec(), "application/xml")), &[])?;
+        let bytes = self.import_call("apply", data, opt, &extra)?;
         serde_json::from_slice(&bytes).map_err(|e| Error::Server(format!("réponse illisible du serveur : {e}")))
+    }
+
+    fn export_inventory(&self, format: &str, secrets: bool) -> Result<Vec<u8>> {
+        let body =
+            serde_json::json!({ "format": format, "includeSecrets": secrets, "confirmSecrets": if secrets { "EXPORTER" } else { "" } });
+        self.raw(
+            "POST",
+            "/api/export",
+            Some((body.to_string().into_bytes(), "application/json")),
+            &[],
+        )
     }
 
     fn recordings(&self) -> Result<Vec<Recording>> {
@@ -342,13 +438,9 @@ impl DataSource for ServerSource {
     }
 
     fn reveal(&self, credential_id: &str, field: SecretField) -> Result<String> {
-        #[derive(serde::Deserialize)]
-        struct V {
-            value: String,
-        }
         let body = serde_json::json!({ "field": field.as_str() });
         Ok(self
-            .call::<V>("POST", &format!("/api/credentials/{}/reveal", seg(credential_id)), Some(&body))?
+            .call::<Revealed>("POST", &format!("/api/credentials/{}/reveal", seg(credential_id)), Some(&body))?
             .value)
     }
 }

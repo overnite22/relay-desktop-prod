@@ -1,0 +1,178 @@
+// Command snippets: side panel, editor and questions asked before sending.
+import { LineEdit, ComboBox, CheckBox, TextEdit, ListView, Button } from "std-widgets.slint";
+import { Theme, SideButton, Labeled } from "common.slint";
+
+export struct SnipRow { name: string, detail: string, category: string, shortcut: string, enter: bool }
+export struct AskRow { label: string, masked: bool, value: string }
+
+export global Snip {
+    in property <[SnipRow]> rows;
+    in-out property <int> selected: -1;
+    in-out property <string> query;
+    // "Toutes les catégories" first.
+    in property <[string]> categories: ["Toutes les catégories"];
+    in-out property <int> category;
+    in property <string> description;
+    in property <string> preview;
+    in property <string> empty-text: "Aucun extrait. « + » pour en créer un.";
+    // Editor.
+    in property <string> f-title;
+    in-out property <string> f-name;
+    in-out property <string> f-category;
+    in-out property <string> f-description;
+    in-out property <string> f-text;
+    in-out property <string> f-shortcut;
+    in-out property <bool> f-enter;
+    // Questions ({?Libellé}).
+    in property <string> ask-title;
+    in property <[AskRow]> asks;
+    callback answer(int, string);
+    callback act(string);
+}
+
+export component SnippetPanel inherits VerticalLayout {
+    in property <bool> ssh-active;
+    padding: 8px;
+    spacing: 6px;
+    keys := FocusScope {
+        height: 62px;
+        key-pressed(e) => {
+            if (e.text == Key.DownArrow && Snip.selected < Snip.rows.length - 1) { Snip.selected += 1; Snip.act("snip-select"); return accept; }
+            if (e.text == Key.UpArrow && Snip.selected > 0) { Snip.selected -= 1; Snip.act("snip-select"); return accept; }
+            reject
+        }
+        VerticalLayout {
+            spacing: 4px;
+            LineEdit {
+                placeholder-text: "Rechercher un extrait…";
+                accessible-label: "Rechercher un extrait";
+                text <=> Snip.query;
+                edited => { Snip.act("snip-filter"); }
+                accepted => { Snip.act("snip-send"); }
+            }
+            ComboBox {
+                model: Snip.categories;
+                current-index <=> Snip.category;
+                accessible-label: "Catégorie";
+                selected => { Snip.act("snip-filter"); }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 2px;
+        SideButton { icon: @image-url("icons/plus.svg"); label: "Nouvel extrait"; tint: #58a6ff; clicked => { Snip.act("snip-new"); } }
+        SideButton { icon: @image-url("icons/pencil.svg"); label: "Modifier"; enabled: Snip.selected >= 0; clicked => { Snip.act("snip-edit"); } }
+        SideButton { icon: @image-url("icons/trash-2.svg"); label: "Supprimer"; tint: #f85149; enabled: Snip.selected >= 0; clicked => { Snip.act("snip-del"); } }
+        Rectangle { horizontal-stretch: 1; }
+        SideButton { icon: @image-url("icons/file-up.svg"); label: "Importer"; show-label: true; clicked => { Snip.act("snip-import"); } }
+        SideButton { icon: @image-url("icons/download.svg"); label: "Exporter"; show-label: true; clicked => { Snip.act("snip-export"); } }
+    }
+    Rectangle {
+        vertical-stretch: 1;
+        border-width: 1px;
+        border-color: Theme.border-soft;
+        border-radius: 4px;
+        background: Theme.bg-elev;
+        if Snip.rows.length == 0: Text {
+            width: parent.width - 20px;
+            text: Snip.empty-text;
+            color: Theme.muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        ListView {
+            for r[i] in Snip.rows: Rectangle {
+                height: 42px;
+                background: i == Snip.selected ? Theme.selection : ta.has-hover ? Theme.bg-hover : transparent;
+                accessible-role: list-item;
+                accessible-label: r.name;
+                accessible-description: r.detail;
+                accessible-item-selected: i == Snip.selected;
+                accessible-action-default => { Snip.selected = i; Snip.act("snip-select"); }
+                ta := TouchArea {
+                    clicked => { Snip.selected = i; Snip.act("snip-select"); }
+                    double-clicked => { Snip.selected = i; Snip.act("snip-send"); }
+                }
+                VerticalLayout {
+                    padding: 5px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: r.name; color: Theme.text; overflow: elide; horizontal-stretch: 1; }
+                        if r.shortcut != "": Text { text: r.shortcut; color: Theme.accent; font-size: 11px; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: r.enter ? r.detail + "  ⏎" : r.detail; color: Theme.muted; font-size: 11px; font-family: "Consolas"; overflow: elide; horizontal-stretch: 1; }
+                        if r.category != "": Text { text: r.category; color: Theme.muted; font-size: 11px; max-width: 110px; overflow: elide; }
+                    }
+                }
+            }
+        }
+    }
+    if Snip.selected >= 0: Rectangle {
+        max-height: 130px;
+        clip: true;
+        VerticalLayout {
+            spacing: 4px;
+            if Snip.description != "": Text { text: Snip.description; color: Theme.text; font-size: 12px; wrap: word-wrap; }
+            Text { text: Snip.preview; color: Theme.muted; font-size: 12px; font-family: "Consolas"; wrap: word-wrap; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button { text: "Envoyer"; primary: true; horizontal-stretch: 1; enabled: Snip.selected >= 0 && root.ssh-active; clicked => { Snip.act("snip-send"); } }
+        Button { text: "Copier"; enabled: Snip.selected >= 0; clicked => { Snip.act("snip-copy"); } }
+    }
+    Button { text: "Envoyer à toutes les sessions SSH…"; enabled: Snip.selected >= 0; clicked => { Snip.act("snip-send-all"); } }
+    Text {
+        text: root.ssh-active ? "Double-clic : envoyer à la session active." : "Ouvrez un onglet SSH pour envoyer un extrait. Dans une console VNC ou Proxmox, utilisez « Copier ».";
+        color: Theme.muted;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}
+
+export component SnippetForm inherits VerticalLayout {
+    callback accepted();
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 10px;
+        Labeled { label: "Nom"; horizontal-stretch: 2; LineEdit { text <=> Snip.f-name; init => { self.focus(); } accepted => { root.accepted(); } } }
+        Labeled { label: "Raccourci (facultatif)"; horizontal-stretch: 1; LineEdit { text <=> Snip.f-shortcut; placeholder-text: "Ctrl+Maj+K"; accepted => { root.accepted(); } } }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        Labeled { label: "Catégorie"; horizontal-stretch: 1; LineEdit { text <=> Snip.f-category; placeholder-text: "Système, Web…"; } }
+        Labeled {
+            label: "Catégories existantes";
+            horizontal-stretch: 1;
+            ComboBox { model: Snip.categories; selected(c) => { if (self.current-index > 0) { Snip.f-category = c; } } }
+        }
+    }
+    Labeled { label: "Description"; LineEdit { text <=> Snip.f-description; } }
+    Labeled { label: "Texte envoyé au terminal"; TextEdit { text <=> Snip.f-text; height: 170px; font-size: 13px; wrap: no-wrap; } }
+    CheckBox { text: "Valider avec Entrée (la commande s'exécute aussitôt)"; checked <=> Snip.f-enter; }
+    Text {
+        text: "Variables : {host} {port} {user} {name} {date} {time}, et {?Libellé} pour une valeur demandée à l'envoi, par exemple {?Service}. ${user} ou {{name}} restent inchangés. Un mot de passe enregistré n'est jamais envoyé.";
+        color: Theme.muted;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}
+
+export component SnippetAsk inherits VerticalLayout {
+    callback accepted();
+    spacing: 10px;
+    for a[i] in Snip.asks: Labeled {
+        label: a.label;
+        LineEdit {
+            input-type: a.masked ? InputType.password : InputType.text;
+            init => { if (i == 0) { self.focus(); } }
+            edited(t) => { Snip.answer(i, t); }
+            accepted => { root.accepted(); }
+        }
+    }
+}

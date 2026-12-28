@@ -1,8 +1,9 @@
 //! SSH + SFTP test server (russh, russh-sftp) serving a folder as `/`:
-//! password `secret` for the user `test`, a shell that echoes its input.
-//! Shared by `tests/sftp.rs` and `examples/sftp_test_server.rs`.
+//! password `secret` for the user `test`, a shell that echoes its input, port
+//! forwarding (refused for the host `interdit.example.com`).
+//! Shared by `tests/sftp.rs`, `tests/tunnel.rs` and `examples/sftp_test_server.rs`.
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, ChannelOpenFailure};
 use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode, Version};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -17,6 +18,20 @@ struct Ssh {
     shells: std::collections::HashSet<ChannelId>,
     /// Current line of the test shell.
     line: Vec<u8>,
+    /// Ports opened by `tcpip-forward`.
+    forwards: HashMap<u32, tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Ssh {
+    fn drop(&mut self) {
+        self.forwards.values().for_each(|t| t.abort());
+    }
+}
+
+const FORBIDDEN: &str = "interdit.example.com";
+
+async fn join(mut socket: tokio::net::TcpStream, channel: Channel<Msg>) {
+    let _ = tokio::io::copy_bidirectional(&mut socket, &mut channel.into_stream()).await;
 }
 
 impl russh::server::Handler for Ssh {
@@ -34,6 +49,64 @@ impl russh::server::Handler for Ssh {
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let host = host.to_owned();
+        tokio::spawn(async move {
+            if host == FORBIDDEN {
+                return reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            }
+            match tokio::net::TcpStream::connect((host.as_str(), port as u16)).await {
+                Ok(socket) => {
+                    reply.accept().await;
+                    join(socket, channel).await;
+                }
+                Err(_) => reply.reject(ChannelOpenFailure::ConnectFailed).await,
+            }
+        });
+        Ok(())
+    }
+
+    async fn tcpip_forward(&mut self, address: &str, port: &mut u32, session: &mut Session) -> Result<bool, Self::Error> {
+        if address == FORBIDDEN {
+            return Ok(false);
+        }
+        let Ok(listener) = tokio::net::TcpListener::bind((address, *port as u16)).await else {
+            return Ok(false);
+        };
+        let (bound, address, handle) = (listener.local_addr()?.port().into(), address.to_owned(), session.handle());
+        *port = bound;
+        let task = tokio::spawn(async move {
+            while let Ok((socket, peer)) = listener.accept().await {
+                let (address, handle) = (address.clone(), handle.clone());
+                tokio::spawn(async move {
+                    let from = (peer.ip().to_string(), peer.port().into());
+                    if let Ok(channel) = handle.channel_open_forwarded_tcpip(address, bound, from.0, from.1).await {
+                        join(socket, channel).await;
+                    }
+                });
+            }
+        });
+        self.forwards.insert(bound, task);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(&mut self, _: &str, port: u32, _: &mut Session) -> Result<bool, Self::Error> {
+        let task = self.forwards.remove(&port);
+        if let Some(t) = &task {
+            t.abort();
+        }
+        Ok(task.is_some())
     }
 
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
@@ -302,6 +375,7 @@ pub async fn serve(root: PathBuf, addr: &str) -> u16 {
                 channels: HashMap::new(),
                 shells: Default::default(),
                 line: Vec::new(),
+                forwards: HashMap::new(),
             };
             let config = config.clone();
             tokio::spawn(async move {

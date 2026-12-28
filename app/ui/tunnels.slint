@@ -1,0 +1,162 @@
+// SSH tunnels: table of the running tunnels (side panel) and list of an entry (editor).
+import { LineEdit, ComboBox, CheckBox, ScrollView, Button } from "std-widgets.slint";
+import { Theme, SideButton, Labeled } from "common.slint";
+
+// Header (a connection) or tunnel of the table.
+export struct TunRow {
+    header: bool,
+    link: int,
+    index: int,
+    title: string,
+    detail: string,
+    error: string,
+    // 0 stopped, 1 active, 2 failed, 3 starting.
+    state: int,
+    can-start: bool,
+    can-stop: bool,
+    web: bool,
+    // Connection without a terminal, and whether it is closed.
+    only: bool,
+    closed: bool,
+}
+export struct TunEdit { dir: int, name: string, listen-host: string, listen-port: string, dest-host: string, dest-port: string, auto: bool, warning: string }
+
+export global Tun {
+    in property <[TunRow]> rows;
+    // Selected SSH entry that has tunnels ("" = none).
+    in property <string> candidate;
+    // "start", "stop", "web", "close", "reopen", "remove" on (link, index).
+    callback row-act(string, int, int);
+    // Editor of an entry.
+    in property <[TunEdit]> edits;
+    in property <[string]> directions;
+    callback set(int, string, string);
+    callback act(string);
+}
+
+export component TunnelPanel inherits VerticalLayout {
+    padding: 8px;
+    spacing: 8px;
+    Button {
+        text: Tun.candidate == "" ? "Ouvrir les tunnels sans terminal" : "Ouvrir les tunnels de « " + Tun.candidate + " » sans terminal";
+        enabled: Tun.candidate != "";
+        clicked => { Tun.act("tunnels-only"); }
+    }
+    Rectangle {
+        vertical-stretch: 1;
+        border-width: 1px;
+        border-color: Theme.border-soft;
+        border-radius: 4px;
+        background: Theme.bg-elev;
+        if Tun.rows.length == 0: Text {
+            width: parent.width - 20px;
+            text: "Aucun tunnel. Ils se définissent par entrée SSH : Modifier → Tunnels.";
+            color: Theme.muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        sv := ScrollView {
+            content-width: self.visible-width;
+            content-height: lay.preferred-height;
+            lay := VerticalLayout {
+                width: sv.visible-width;
+                alignment: start;
+                for r in Tun.rows: Rectangle {
+                    background: r.header ? Theme.bg-title : transparent;
+                    accessible-role: list-item;
+                    accessible-label: r.title;
+                    accessible-description: r.error != "" ? r.detail + " " + r.error : r.detail;
+                    HorizontalLayout {
+                        padding: 6px;
+                        padding-left: r.header ? 8px : 14px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: start;
+                            padding-top: 4px;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: r.state == 1 ? #3fb950 : r.state == 2 ? #f85149 : r.state == 3 ? #e3b341 : Theme.muted.with-alpha(0.5);
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: r.title; color: Theme.text; font-weight: r.header ? 600 : 400; overflow: elide; }
+                            Text { text: r.detail; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                            if r.error != "": Text { text: r.error; color: r.state == 2 ? #f85149 : #d29922; font-size: 11px; wrap: word-wrap; }
+                        }
+                        VerticalLayout {
+                            alignment: start;
+                            HorizontalLayout {
+                                spacing: 2px;
+                                if r.web: SideButton { icon: @image-url("icons/external-link.svg"); label: "Ouvrir dans le navigateur"; tint: #58a6ff; clicked => { Tun.row-act("web", r.link, r.index); } }
+                                if r.can-start: SideButton { icon: @image-url("icons/play.svg"); label: "Démarrer"; tint: #3fb950; clicked => { Tun.row-act("start", r.link, r.index); } }
+                                if r.can-stop: SideButton { icon: @image-url("icons/square.svg"); label: "Arrêter"; tint: #f85149; clicked => { Tun.row-act("stop", r.link, r.index); } }
+                                if r.header && r.only && r.closed: SideButton { icon: @image-url("icons/refresh-cw.svg"); label: "Rouvrir la connexion"; clicked => { Tun.row-act("reopen", r.link, 0); } }
+                                if r.header && r.only: SideButton { icon: @image-url("icons/x.svg"); label: r.closed ? "Retirer de la liste" : "Fermer la connexion et ses tunnels"; clicked => { Tun.row-act("close", r.link, 0); } }
+                            }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border-soft; }
+                }
+            }
+        }
+    }
+    Text {
+        text: "Les tunnels d'un onglet SSH se ferment avec lui.";
+        color: Theme.muted;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}
+
+export component TunnelForm inherits VerticalLayout {
+    spacing: 8px;
+    if Tun.edits.length == 0: Text { text: "Aucun tunnel sur cette entrée."; color: Theme.muted; }
+    if Tun.edits.length > 0: sv := ScrollView {
+        height: min(360px, lay.preferred-height);
+        content-width: self.visible-width;
+        content-height: lay.preferred-height;
+        lay := VerticalLayout {
+            width: sv.visible-width;
+            spacing: 8px;
+            alignment: start;
+            for t[i] in Tun.edits: Rectangle {
+                border-width: 1px;
+                border-color: Theme.border;
+                border-radius: 4px;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ComboBox { width: 190px; model: Tun.directions; current-index: t.dir; accessible-label: "Type de tunnel"; selected => { Tun.set(i, "dir", self.current-index); } }
+                        LineEdit { horizontal-stretch: 1; text: t.name; placeholder-text: "Nom (facultatif)"; edited(v) => { Tun.set(i, "name", v); } }
+                        VerticalLayout {
+                            alignment: center;
+                            SideButton { icon: @image-url("icons/trash-2.svg"); label: "Supprimer ce tunnel"; tint: #f85149; clicked => { Tun.act("tun-del:" + i); } }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Labeled { label: t.dir == 1 ? "Écoute sur le serveur" : "Écoute sur ce poste"; horizontal-stretch: 2; LineEdit { text: t.listen-host; placeholder-text: "127.0.0.1"; edited(v) => { Tun.set(i, "listen-host", v); } } }
+                        Labeled { label: "Port (0 = auto)"; horizontal-stretch: 1; LineEdit { min-width: 70px; text: t.listen-port; placeholder-text: t.dir == 2 ? "1080" : "8080"; edited(v) => { Tun.set(i, "listen-port", v); } } }
+                        if t.dir != 2: Labeled { label: t.dir == 1 ? "Destination vue de ce poste" : "Destination vue du serveur"; horizontal-stretch: 2; LineEdit { text: t.dest-host; placeholder-text: t.dir == 1 ? "127.0.0.1" : "serveur-interne"; edited(v) => { Tun.set(i, "dest-host", v); } } }
+                        if t.dir != 2: Labeled { label: "Port"; horizontal-stretch: 1; LineEdit { min-width: 70px; text: t.dest-port; placeholder-text: "80"; edited(v) => { Tun.set(i, "dest-port", v); } } }
+                    }
+                    CheckBox { text: "Ouvrir avec la session"; checked: t.auto; toggled => { Tun.set(i, "auto", self.checked ? "1" : ""); } }
+                    if t.warning != "": Text { text: t.warning; color: #d29922; font-size: 12px; wrap: word-wrap; }
+                }
+            }
+        }
+    }
+    HorizontalLayout { alignment: start; Button { text: "Ajouter un tunnel"; clicked => { Tun.act("tun-add"); } } }
+    Text {
+        text: "Local (-L) : un port de ce poste mène à une machine vue du serveur. Distant (-R) : un port du serveur mène à une machine vue de ce poste. Dynamique (-D) : proxy SOCKS5 sur ce poste.";
+        color: Theme.muted;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}

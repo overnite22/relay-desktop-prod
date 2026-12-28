@@ -112,6 +112,9 @@ fn on_key(ui: &AppWindow, text: SharedString, ctrl: bool, alt: bool, shift: bool
         redraw(ui);
         return;
     }
+    if snippets::shortcut(ui, &text, ctrl, alt, shift) {
+        return;
+    }
     let letter = |c: &str| text.as_str().eq_ignore_ascii_case(c);
     let selected = || active_session(ui, |x| x.term.as_ref().is_some_and(|t| t.lock().unwrap().has_selection())) == Some(true);
     // Copy: Ctrl+Shift+C and Ctrl+Insert always, Ctrl+C when text is selected

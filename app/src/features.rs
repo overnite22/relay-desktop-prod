@@ -31,6 +31,7 @@ fn current_folder(s: &State) -> Option<Folder> {
 
 /// Ribbon enable states and status bar path for the current selection.
 pub fn update_flags(ui: &AppWindow) {
+    trash::update_flags(ui);
     with(|s| {
         let entry = current_entry(s);
         ui.set_has_entry(entry.is_some());
@@ -46,6 +47,7 @@ pub fn update_flags(ui: &AppWindow) {
         ui.set_status_path(folder_path(&s.tree, folder.as_deref()).into());
         ui.set_ctx_ssh(ssh_targets(s).len() as i32);
         ui.set_marked_count(s.marked.len() as i32);
+        nettools::update_flags(ui, s);
     });
 }
 
@@ -64,6 +66,7 @@ pub fn update_counts(ui: &AppWindow) {
 pub fn after_load(ui: &AppWindow) {
     update_counts(ui);
     update_flags(ui);
+    snippets::refresh(ui);
     probe_entries(ui, None);
 }
 
@@ -209,7 +212,7 @@ fn fill_creds(ui: &AppWindow) {
     ui.set_cred_rows(ModelRc::new(VecModel::from(rows)));
 }
 
-fn open_creds(ui: &AppWindow) {
+pub fn open_creds(ui: &AppWindow) {
     fill_creds(ui);
     ui.set_cred_selected(-1);
     ui.set_cred_info("".into());
@@ -246,7 +249,8 @@ fn web_page(ui: &AppWindow, what: &str) {
 }
 
 pub fn act(ui: &AppWindow, id: &str) {
-    if notes::act(ui, id) || bulk::act(ui, id) || admin::act(ui, id) {
+    if notes::act(ui, id) || bulk::act(ui, id) || admin::act(ui, id) || snippets::act(ui, id) || tunnels::act(ui, id) || trash::act(ui, id)
+    {
         return;
     }
     match id {
@@ -433,20 +437,14 @@ pub fn act(ui: &AppWindow, id: &str) {
                     "Lecture du coffre…",
                     move || src.reveal(&c.id, SecretField::Password).map(Zeroizing::new),
                     |ui, r| match r {
-                        Ok(pw) => match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(pw.as_str())) {
-                            Ok(()) => {
-                                ui.set_cred_info("Mot de passe copié. Le presse-papiers sera vidé dans 30 secondes.".into());
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(Duration::from_secs(30));
-                                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                                        if cb.get_text().is_ok_and(|t| t == pw.as_str()) {
-                                            let _ = cb.clear();
-                                        }
-                                    }
-                                });
+                        Ok(pw) => ui.set_cred_info(
+                            if copy_secret(pw) {
+                                "Mot de passe copié. Le presse-papiers sera vidé dans 30 secondes."
+                            } else {
+                                "Presse-papiers indisponible."
                             }
-                            Err(e) => ui.set_cred_info(format!("Presse-papiers indisponible : {e}").into()),
-                        },
+                            .into(),
+                        ),
                         Err(e) => ui.set_cred_info(e.to_string().into()),
                     },
                 );
@@ -483,7 +481,7 @@ pub fn act(ui: &AppWindow, id: &str) {
                 s.back_to_creds = true;
             });
             ui.set_confirm_ok("".into());
-            ui.set_confirm_text(format!("Supprimer définitivement l'identifiant « {} » ?", c.name).into());
+            ui.set_confirm_text(trash::credential_text(&c.name).into());
             ui.set_dialog_error("".into());
             ui.set_dialog("confirm".into());
         }
@@ -797,6 +795,15 @@ fn submit_quick(ui: &AppWindow) {
     ui.set_q_password("".into());
     let Some(src) = source() else { return };
     let creds = with(|s| s.creds.clone());
+    if kind == Kind::Web {
+        let cred = cred.as_ref().and_then(|id| creds.iter().find(|c| &c.id == id));
+        let mut login = webtab::Login::with_credential(&src, cred, &typed_user);
+        if cred.is_none() && !typed_pw.is_empty() {
+            login.secret = webtab::Secret::Typed(typed_pw);
+        }
+        close_dialog(ui);
+        return webtab::launch(ui, &entry, login, false);
+    }
     let launched = entry.clone();
     bg(
         ui,
@@ -889,4 +896,48 @@ pub fn confirm_as(ui: &AppWindow, text: String, ok: &str, then: impl FnOnce(&App
     ui.set_confirm_text(text.into());
     ui.set_dialog_error("".into());
     ui.set_dialog("confirm".into());
+}
+
+static COPIED: std::sync::Mutex<Option<Zeroizing<String>>> = std::sync::Mutex::new(None);
+
+/// Copies a secret, kept out of the clipboard history and cloud, and clears it
+/// after 30 seconds if it is still there.
+pub fn copy_secret(secret: Zeroizing<String>) -> bool {
+    let Ok(mut cb) = arboard::Clipboard::new() else { return false };
+    #[cfg(windows)]
+    let done = {
+        use arboard::SetExtWindows;
+        cb.set()
+            .exclude_from_monitoring()
+            .exclude_from_cloud()
+            .exclude_from_history()
+            .text(secret.as_str())
+    };
+    #[cfg(not(windows))]
+    let done = cb.set_text(secret.as_str());
+    if done.is_err() {
+        return false;
+    }
+    *COPIED.lock().unwrap() = Some(secret.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(30));
+        clear_secret(&secret);
+    });
+    true
+}
+
+/// Clears the last copied secret now (session opened).
+pub fn forget_secret() {
+    let last = COPIED.lock().unwrap().take();
+    if let Some(s) = last {
+        clear_secret(&s);
+    }
+}
+
+fn clear_secret(secret: &str) {
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        if cb.get_text().is_ok_and(|t| t == secret) {
+            let _ = cb.clear();
+        }
+    }
 }

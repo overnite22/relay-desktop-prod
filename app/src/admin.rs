@@ -24,6 +24,10 @@ pub struct Admin {
     recordings: Vec<Recording>,
     plan: Option<ImportPlan>,
     plan_data: Vec<u8>,
+    /// Analysis options of the last preview (reused by the import).
+    plan_opt: ImportOptions,
+    /// CSV mapping shown after the last preview (sent only once edited).
+    map_shown: String,
     /// Sync source being edited (`None`: new source).
     src_edit: Option<String>,
 }
@@ -347,22 +351,22 @@ fn reload_keep_detail(ui: &AppWindow) {
 }
 
 #[cfg(windows)]
-fn save_as(title: &str, name: &str) -> Option<PathBuf> {
+pub fn save_as(title: &str, name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).set_file_name(name).save_file()
 }
 
 #[cfg(not(windows))]
-fn save_as(_: &str, _: &str) -> Option<PathBuf> {
+pub fn save_as(_: &str, _: &str) -> Option<PathBuf> {
     None
 }
 
 #[cfg(windows)]
-fn pick(title: &str, filter: (&str, &[&str])) -> Option<PathBuf> {
+pub fn pick(title: &str, filter: (&str, &[&str])) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).add_filter(filter.0, filter.1).pick_file()
 }
 
 #[cfg(not(windows))]
-fn pick(_: &str, _: (&str, &[&str])) -> Option<PathBuf> {
+pub fn pick(_: &str, _: (&str, &[&str])) -> Option<PathBuf> {
     None
 }
 
@@ -487,26 +491,130 @@ fn backup_restore(ui: &AppWindow) {
     );
 }
 
-fn import_preview(ui: &AppWindow) {
-    let path = PathBuf::from(ui.get_imp_path().trim());
-    let Some(src) = source() else { return };
+/// Import formats: id, file dialog label, extensions, hint.
+const IMPORT_FORMATS: [(&str, &str, &[&str], &str); 6] = [
+    ("rdm", "Export RDM", &["rdm", "xml"], "Dans RDM : Fichier → Exporter → Exporter tout au format .rdm, sans mot de passe. Les mots de passe chiffrés par RDM devront être ressaisis."),
+    ("mremoteng", "confCons.xml mRemoteNG", &["xml"], "Fichier confCons.xml (%APPDATA%\\mRemoteNG) : les mots de passe sont déchiffrés vers le coffre ; mot de passe maître demandé si le fichier est protégé."),
+    ("putty", "Export du registre PuTTY", &["reg"], "regedit → HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions → Exporter. Les clés .ppk référencées sont seulement mentionnées en note."),
+    ("csv", "Fichier CSV", &["csv", "txt", "tsv"], "Une ligne par entrée ; séparateur, en-tête et correspondance des colonnes réglables. Dossier au format « A/B/C »."),
+    ("keepass", "Export XML KeePass", &["xml"], "KeePass : Fichier → Exporter → KeePass XML (2.x). Les entrées deviennent des identifiants du coffre, préfixés par le dossier d'import."),
+    ("bitwarden", "Export JSON Bitwarden", &["json"], "Bitwarden : Outils → Exporter le coffre → .json non chiffré. Connexions et clés SSH deviennent des identifiants du coffre."),
+];
+
+fn import_format(ui: &AppWindow) -> (&'static str, &'static str, &'static [&'static str], &'static str) {
+    IMPORT_FORMATS
+        .get(ui.get_imp_format() as usize)
+        .copied()
+        .unwrap_or(IMPORT_FORMATS[0])
+}
+
+/// Analysis options from the dialog; the CSV mapping is sent once edited.
+fn import_opts(ui: &AppWindow) -> ImportOptions {
+    let f = import_format(ui).0;
+    let mapping = ui.get_imp_mapping().to_string();
+    let edited = f == "csv" && !mapping.trim().is_empty() && mapping != with(|s| s.admin.map_shown.clone());
+    ImportOptions {
+        format: f.into(),
+        password: ui.get_imp_password().to_string(),
+        separator: ["", ";", ",", "tab", "|"].get(ui.get_imp_sep() as usize).unwrap_or(&"").to_string(),
+        header: ["", "yes", "no"].get(ui.get_imp_header() as usize).unwrap_or(&"").to_string(),
+        mapping: edited.then(|| mapping.split(',').map(|m| m.trim().to_string()).collect()),
+        link: ui.get_imp_link(),
+        ..Default::default()
+    }
+}
+
+fn import_reset(ui: &AppWindow) {
+    let (_, _, _, hint) = import_format(ui);
+    let label = relay_desktop_core::imports::label(import_format(ui).0);
+    ui.set_imp_hint(hint.into());
+    ui.set_imp_root(format!("Import {label}").into());
+    ui.set_imp_path("".into());
+    ui.set_imp_password("".into());
+    ui.set_imp_sep(0);
+    ui.set_imp_header(0);
+    ui.set_imp_mapping("".into());
+    ui.set_imp_columns("".into());
+    ui.set_imp_link(false);
     ui.set_imp_summary("".into());
+    ui.set_imp_rows(ModelRc::new(VecModel::from(Vec::<ListRow>::new())));
+    ui.set_imp_cred_names(strings(vec!["(aucun)".into()]));
+    ui.set_imp_ssh(0);
+    ui.set_imp_rdp(0);
+    ui.set_imp_ready(false);
+    ui.set_dialog_error("".into());
+    with(|s| {
+        s.admin.plan = None;
+        s.admin.plan_data.clear();
+        s.admin.map_shown.clear();
+    });
+}
+
+#[cfg(windows)]
+fn confirm_secrets() -> bool {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Exporter les mots de passe EN CLAIR ?")
+        .set_description("Le fichier contiendra TOUS les mots de passe, clés privées et secrets TOTP EN CLAIR. Quiconque l'obtient accède à vos serveurs. Continuer ?")
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
+#[cfg(not(windows))]
+fn confirm_secrets() -> bool {
+    false
+}
+
+fn export_inventory(ui: &AppWindow) {
+    let Some(src) = source() else { return };
+    let secrets = ui.get_exp_secrets();
+    let fmt = if ui.get_exp_format() == 1 { "json" } else { "csv" };
+    if secrets && !confirm_secrets() {
+        return;
+    }
+    let Some(path) = save_as("Exporter l'inventaire", &format!("relay-inventaire.{fmt}")) else {
+        return;
+    };
     bg(
         ui,
-        "Analyse de l'export RDM…",
+        "Export de l'inventaire…",
         move || {
-            let data = std::fs::read(&path).map_err(|e| Error::Invalid(e.to_string()))?;
-            let plan = src.import_preview(&data)?;
-            Ok((data, plan))
+            let data = src.export_inventory(fmt, secrets)?;
+            std::fs::write(&path, &data).map_err(|e| Error::Invalid(e.to_string()))?;
+            Ok(path)
         },
         |ui, r| match r {
-            Ok((data, plan)) => show_plan(ui, data, plan),
+            Ok(p) => ui.set_status(format!("Inventaire exporté : {}", p.display()).into()),
             Err(e) => fail(ui, e),
         },
     );
 }
 
-fn show_plan(ui: &AppWindow, data: Vec<u8>, plan: ImportPlan) {
+fn import_preview(ui: &AppWindow) {
+    let path = PathBuf::from(ui.get_imp_path().trim());
+    let Some(src) = source() else { return };
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let opt = import_opts(ui);
+    ui.set_imp_summary("".into());
+    bg(
+        ui,
+        "Analyse du fichier…",
+        move || {
+            let data = std::fs::read(&path).map_err(|e| Error::Invalid(e.to_string()))?;
+            let plan = src.import_preview(&data, &opt)?;
+            Ok((data, plan, opt))
+        },
+        |ui, r| match r {
+            Ok((data, plan, opt)) => show_plan(ui, data, plan, opt),
+            Err(e) => fail(ui, e),
+        },
+    );
+}
+
+fn show_plan(ui: &AppWindow, data: Vec<u8>, plan: ImportPlan, opt: ImportOptions) {
     let mut list: Vec<ListRow> = plan
         .entries
         .iter()
@@ -533,6 +641,35 @@ fn show_plan(ui: &AppWindow, data: Vec<u8>, plan: ImportPlan) {
         extra: s.reason.clone().into(),
         status: 0,
     }));
+    list.extend(plan.credentials.iter().map(|c| {
+        let flags = [
+            (c.has_password, "mot de passe"),
+            (c.has_private_key, "clé privée"),
+            (c.has_totp, "TOTP"),
+            (c.encrypted_secret, "à ressaisir"),
+        ];
+        ListRow {
+            name: c.name.clone().into(),
+            detail: format!(
+                "Identifiant · Coffre{}",
+                c.path.iter().map(|p| format!(" / {p}")).collect::<String>()
+            )
+            .into(),
+            extra: flags.iter().filter(|f| f.0).map(|f| f.1).collect::<Vec<_>>().join(", ").into(),
+            status: 1,
+        }
+    }));
+    let (columns, mapping) = plan.table.as_ref().map_or_else(Default::default, |t| {
+        let cols = t
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{}. {c}", i + 1))
+            .collect::<Vec<_>>();
+        (format!("Colonnes : {}", cols.join(" · ")), t.mapping.join(","))
+    });
+    ui.set_imp_columns(columns.into());
+    ui.set_imp_mapping(mapping.clone().into());
     let mut summary = format!(
         "{} entrée(s), {} identifiant(s), {} dossier(s), {} ignorée(s).",
         plan.entries.len(),
@@ -557,6 +694,8 @@ fn show_plan(ui: &AppWindow, data: Vec<u8>, plan: ImportPlan) {
     with(|s| {
         s.admin.plan = Some(plan);
         s.admin.plan_data = data;
+        s.admin.plan_opt = opt;
+        s.admin.map_shown = mapping;
     });
 }
 
@@ -575,6 +714,7 @@ fn import_apply(ui: &AppWindow) {
         root: ui.get_imp_root().trim().to_string(),
         ssh_default: name(ui.get_imp_ssh()),
         rdp_default: name(ui.get_imp_rdp()),
+        ..with(|s| s.admin.plan_opt.clone())
     };
     bg(
         ui,
@@ -586,8 +726,10 @@ fn import_apply(ui: &AppWindow) {
                 with(|s| {
                     s.admin.plan = None;
                     s.admin.plan_data.clear();
-                    s.expanded.insert(res.root_id.clone());
-                    s.current = Some(Sel::Folder(res.root_id.clone()));
+                    if !res.root_id.is_empty() {
+                        s.expanded.insert(res.root_id.clone());
+                        s.current = Some(Sel::Folder(res.root_id.clone()));
+                    }
                 });
                 ui.set_status(
                     format!(
@@ -653,23 +795,17 @@ pub fn act(ui: &AppWindow, id: &str) -> bool {
         ),
         "adm-select" => {}
         "import" => {
-            with(|s| {
-                s.admin.plan = None;
-                s.admin.plan_data.clear();
-            });
-            ui.set_imp_path("".into());
-            ui.set_imp_root("Import RDM".into());
-            ui.set_imp_summary("".into());
-            ui.set_imp_rows(ModelRc::new(VecModel::from(Vec::<ListRow>::new())));
-            ui.set_imp_cred_names(strings(vec!["(aucun)".into()]));
-            ui.set_imp_ssh(0);
-            ui.set_imp_rdp(0);
-            ui.set_imp_ready(false);
-            ui.set_dialog_error("".into());
+            ui.set_imp_format(0);
+            ui.set_exp_format(0);
+            ui.set_exp_secrets(false);
+            import_reset(ui);
             ui.set_dialog("import".into());
         }
+        "imp-format" => import_reset(ui),
+        "exp-run" => export_inventory(ui),
         "imp-browse" => {
-            if let Some(p) = pick("Export Remote Desktop Manager", ("Export RDM", &["rdm", "xml"])) {
+            let (_, label, exts, _) = import_format(ui);
+            if let Some(p) = pick("Fichier à importer", (label, exts)) {
                 ui.set_imp_path(p.to_string_lossy().to_string().into());
                 import_preview(ui);
             }

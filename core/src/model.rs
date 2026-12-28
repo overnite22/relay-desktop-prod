@@ -58,6 +58,9 @@ pub struct Folder {
     /// Default credential per protocol inherited by the folder content.
     #[serde(deserialize_with = "nullable")]
     pub credentials: BTreeMap<String, Option<String>>,
+    /// Icon and colour (`icon`, `color`), same keys as entries.
+    #[serde(deserialize_with = "nullable")]
+    pub settings: serde_json::Map<String, serde_json::Value>,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -6,6 +6,7 @@ use relay_desktop_core::charset::{Charset, CHARSETS};
 use relay_desktop_core::conn::{Audio, Gateway, KeyHook, VncOptions, COLOR_DEPTHS, RDP_SECURITY, SSH_SCHEMES, TERM_FONTS, VNC_DEPTHS};
 use relay_desktop_core::highlight::{self, Rule};
 use relay_desktop_core::termtheme;
+use relay_desktop_core::webfill::{OpenIn, WebOptions};
 
 fn num(v: u32) -> SharedString {
     if v == 0 {
@@ -35,6 +36,7 @@ fn fixed_default(res: Resolution, w: u32, h: u32) -> (u32, u32) {
 /// Fills the section from the entry settings.
 pub fn load(ui: &AppWindow, e: &Entry) {
     ui.set_e_section(0);
+    tunnels::load_entry(e);
     let r = RdpOptions::from_settings(&e.settings);
     ui.set_er_res(Resolution::ALL.iter().position(|x| *x == r.resolution).unwrap_or(0) as i32);
     ui.set_er_width(num(r.width));
@@ -82,6 +84,14 @@ pub fn load(ui: &AppWindow, e: &Entry) {
     ui.set_ev_depth(VNC_DEPTHS.iter().position(|d| *d == v.color_depth).unwrap_or(0) as i32);
     ui.set_ev_read_only(v.read_only);
     ui.set_ev_remote_cursor(v.remote_cursor);
+    let w = WebOptions::from_settings(&e.settings);
+    ui.set_ew_open(OpenIn::ALL.iter().position(|o| *o == w.open).unwrap_or(0) as i32);
+    ui.set_ew_auto(w.auto_fill);
+    ui.set_ew_user_sel(w.user_selector.into());
+    ui.set_ew_pass_sel(w.password_selector.into());
+    ui.set_ew_private(w.private);
+    ui.set_ew_ignore_cert(w.ignore_cert == Some(true));
+    ui.set_ew_cert(w.cert_sha256.into());
     ui.set_es_highlight(match s.highlight {
         None => 0,
         Some(true) => 1,
@@ -165,6 +175,7 @@ pub fn store(ui: &AppWindow, e: &mut Entry) -> Result<(), String> {
             };
             s.validate()?;
             s.apply(&mut e.settings);
+            tunnels::store_entry(ui, e)?;
         }
         Kind::Vnc => VncOptions {
             color_depth: VNC_DEPTHS.get(ui.get_ev_depth().max(0) as usize).copied().unwrap_or(0),
@@ -172,6 +183,22 @@ pub fn store(ui: &AppWindow, e: &mut Entry) -> Result<(), String> {
             remote_cursor: ui.get_ev_remote_cursor(),
         }
         .apply(&mut e.settings),
+        Kind::Web => {
+            let before = WebOptions::from_settings(&e.settings);
+            let ignore = ui.get_ew_ignore_cert();
+            let w = WebOptions {
+                open: OpenIn::ALL.get(ui.get_ew_open().max(0) as usize).copied().unwrap_or_default(),
+                auto_fill: ui.get_ew_auto(),
+                user_selector: ui.get_ew_user_sel().trim().into(),
+                password_selector: ui.get_ew_pass_sel().trim().into(),
+                private: ui.get_ew_private(),
+                ignore_cert: if ignore { Some(true) } else { before.ignore_cert.map(|_| false) },
+                // Unchecked, or "Oublier": the next certificate is asked about again.
+                cert_sha256: if ignore { ui.get_ew_cert().into() } else { String::new() },
+            };
+            w.validate()?;
+            w.apply(&mut e.settings);
+        }
         _ => {}
     }
     Ok(())
@@ -215,6 +242,7 @@ pub fn open_options(ui: &AppWindow) {
         ui.set_o_rdp_res(GLOBAL_RES.iter().position(|r| *r == res).unwrap_or(0) as i32);
         ui.set_o_rdp_width(num(o.rdp_width));
         ui.set_o_rdp_height(num(o.rdp_height));
+        ui.set_o_web_open(i32::from(o.web_open.as_deref() == Some("browser")));
     });
     ui.set_dialog_error("".into());
     ui.set_dialog("options".into());
@@ -257,6 +285,7 @@ pub fn submit_options(ui: &AppWindow) {
         o.term_highlight = ui.get_o_highlight();
         o.rdp_resolution = Some(res.key().into());
         (o.rdp_width, o.rdp_height) = if res == Resolution::Fixed { (w, h) } else { (0, 0) };
+        o.web_open = (ui.get_o_web_open() == 1).then(|| "browser".into());
         o.save()
     });
     if let Err(e) = saved {

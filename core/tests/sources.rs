@@ -203,14 +203,13 @@ fn local_rules() {
             ..Default::default()
         })
         .unwrap();
-    // No cycles, no deleting non-empty folders or used credentials.
+    // No cycles, no deleting used credentials.
     assert!(src
         .save_folder(&Folder {
             parent_id: Some(b.id.clone()),
             ..a.clone()
         })
         .is_err());
-    assert!(src.delete_folder(&a.id).is_err());
     let cred = src
         .save_credential(
             None,
@@ -338,9 +337,26 @@ fn extras(src: &dyn DataSource) {
         .unwrap();
     let mut sc2 = sc.clone();
     sc2.sudo = true;
+    sc2.category = "Système".into();
+    sc2.description = "Espace libre de {name}".into();
+    sc2.enter = true;
+    sc2.shortcut = "ctrl+shift+d".into();
     src.save_command(&sc2).unwrap();
-    let list = src.saved_commands().unwrap();
-    assert!(list.iter().any(|x| x.id == sc.id && x.sudo && x.command == "df -h"));
+    let saved = src.saved_commands().unwrap().into_iter().find(|x| x.id == sc.id).unwrap();
+    assert_eq!((saved.command.as_str(), saved.sudo, saved.enter), ("df -h", true, true));
+    assert_eq!(
+        (saved.category.as_str(), saved.description.as_str(), saved.shortcut.as_str()),
+        ("Système", "Espace libre de {name}", "ctrl+shift+d")
+    );
+    // Cleared fields are really cleared.
+    let cleared = relay_desktop_core::command::SavedCommand {
+        category: String::new(),
+        enter: false,
+        ..saved
+    };
+    src.save_command(&cleared).unwrap();
+    let saved = src.saved_commands().unwrap().into_iter().find(|x| x.id == sc.id).unwrap();
+    assert!(saved.category.is_empty() && !saved.enter && saved.shortcut == "ctrl+shift+d");
     src.delete_command(&sc.id).unwrap();
     src.delete_workspace(&w.id).unwrap();
     src.delete_entry(&e.id).unwrap();
@@ -437,9 +453,9 @@ fn server_admin() {
     assert!(!src.sync_sources().unwrap().iter().any(|s| s.id == created.id));
     src.recordings().unwrap();
     let xml = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sample.rdm")).unwrap();
-    let plan = src.import_preview(&xml).unwrap();
+    let plan = src.import_preview(&xml, &Default::default()).unwrap();
     assert_eq!((plan.entries.len(), plan.credentials.len(), plan.skipped.len()), (4, 1, 2));
-    assert!(src.import_preview(b"<autre/>").is_err());
+    assert!(src.import_preview(b"<autre/>", &Default::default()).is_err());
     let opt = ImportOptions {
         root: "Import test".into(),
         ..Default::default()
@@ -454,4 +470,94 @@ fn server_admin() {
     let kept = src.merge_entries(&g.entries[0].id, &others).unwrap();
     assert_eq!(kept.id, g.entries[0].id);
     assert!(src.duplicates().unwrap().len() < groups.len());
+}
+
+#[test]
+fn local_folder_settings_migration_and_organization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.relay");
+    drop(LocalSource::create(&path, "mot de passe maître").unwrap());
+    // Base antérieure : dossiers sans colonne settings.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "ALTER TABLE folders DROP COLUMN settings;
+         INSERT INTO folders(id, parent_id, name, credentials, created_at, updated_at) VALUES ('f1', NULL, 'Ancien', '{}', 't', 't');",
+    )
+    .unwrap();
+    drop(raw);
+    let src = LocalSource::open(&path, "mot de passe maître").unwrap();
+    let mut f = src.tree().unwrap().folders.remove(0);
+    assert!(f.settings.is_empty());
+    f.settings = serde_json::json!({"icon": "database", "color": "#ABCDEF"})
+        .as_object()
+        .cloned()
+        .unwrap();
+    let f = src.save_folder(&f).unwrap();
+    assert_eq!(f.settings["color"], "#abcdef");
+    let mut bad = f.clone();
+    bad.settings.insert("icon".into(), "fusee".into());
+    assert!(matches!(src.save_folder(&bad), Err(Error::Invalid(_))));
+    let mut e = Entry::new(Kind::Ssh);
+    e.name = "web01".into();
+    e.host = "203.0.113.10".into();
+    e.settings = serde_json::json!({"tags": ["prod", " Prod "], "customFields": [{"name": "Baie", "value": "B42"}]})
+        .as_object()
+        .cloned()
+        .unwrap();
+    let e = src.save_entry(&e).unwrap();
+    assert_eq!(organize::tags(&e.settings), vec!["prod"]);
+    assert_eq!(organize::custom_fields(&e.settings)[0].value, "B42");
+}
+
+#[test]
+fn local_saved_commands_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.relay");
+    drop(LocalSource::create(&path, "mot de passe maître").unwrap());
+    // Base antérieure : commandes enregistrées sans les colonnes des extraits.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "ALTER TABLE saved_commands DROP COLUMN description;
+         ALTER TABLE saved_commands DROP COLUMN category;
+         ALTER TABLE saved_commands DROP COLUMN enter;
+         ALTER TABLE saved_commands DROP COLUMN shortcut;
+         INSERT INTO saved_commands VALUES ('c1', 'Disque', 'df -h', 1, 't', 't');",
+    )
+    .unwrap();
+    drop(raw);
+    let src = LocalSource::open(&path, "mot de passe maître").unwrap();
+    let list = src.saved_commands().unwrap();
+    assert_eq!((list.len(), list[0].name.as_str(), list[0].sudo), (1, "Disque", true));
+    assert!(!list[0].enter && list[0].category.is_empty());
+    let mut c = list[0].clone();
+    c.category = "Système".into();
+    src.save_command(&c).unwrap();
+    assert_eq!(src.saved_commands().unwrap()[0].category, "Système");
+}
+
+/// Server released before the snippets: `RELAY_TEST_OLD_SERVER`, `RELAY_TEST_OLD_TOKEN`.
+#[test]
+#[ignore]
+fn server_without_snippets() {
+    let src = ServerSource::connect(
+        &std::env::var("RELAY_TEST_OLD_SERVER").unwrap(),
+        &std::env::var("RELAY_TEST_OLD_TOKEN").unwrap(),
+        "t",
+    )
+    .unwrap();
+    let c = relay_desktop_core::command::SavedCommand {
+        name: "Disque".into(),
+        command: "df -h".into(),
+        ..Default::default()
+    };
+    let saved = src.save_command(&c).unwrap();
+    assert!(src.saved_commands().unwrap().iter().any(|x| x.id == saved.id && !x.enter));
+    let e = src
+        .save_command(&command::SavedCommand {
+            enter: true,
+            ..saved.clone()
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("trop ancien"), "{e}");
+    src.delete_command(&saved.id).unwrap();
 }

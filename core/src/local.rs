@@ -3,7 +3,10 @@
 //! derived from the master password (see [`crate::vault`]).
 
 use crate::command::SavedCommand;
+use crate::credhistory::{self, CredentialVersion};
+use crate::history;
 use crate::model::*;
+use crate::moves::Item;
 use crate::source::{DataSource, Error, Result};
 use crate::vault::{random_salt, Key};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -38,6 +41,14 @@ CREATE TABLE IF NOT EXISTS saved_commands (
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 ";
 
+/// Snippet columns added to `saved_commands` by [`migrate`].
+const SNIPPET_COLUMNS: [(&str, &str); 4] = [
+    ("description", "TEXT NOT NULL DEFAULT ''"),
+    ("category", "TEXT NOT NULL DEFAULT ''"),
+    ("enter", "INTEGER NOT NULL DEFAULT 0"),
+    ("shortcut", "TEXT NOT NULL DEFAULT ''"),
+];
+
 #[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct Secrets {
@@ -58,14 +69,31 @@ impl Secrets {
             .enumerate()
             .fold(0, |acc, (i, v)| if v.is_empty() { acc } else { acc | 1 << i })
     }
+
+    fn get(&self, field: SecretField) -> &str {
+        match field {
+            SecretField::Password => &self.password,
+            SecretField::PrivateKey => &self.private_key,
+            SecretField::Passphrase => &self.passphrase,
+            SecretField::Totp => &self.totp,
+        }
+    }
+
+    /// Bits of the secrets that differ from `other` (same order as `flags`).
+    fn changed(&self, other: &Secrets) -> i64 {
+        credhistory::FIELDS
+            .iter()
+            .enumerate()
+            .fold(0, |acc, (i, f)| acc | ((self.get(*f) != other.get(*f)) as i64) << i)
+    }
 }
 
 pub struct LocalSource {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     key: Key,
 }
 
-fn db(e: rusqlite::Error) -> Error {
+pub(crate) fn db(e: rusqlite::Error) -> Error {
     Error::Database(e.to_string())
 }
 
@@ -75,7 +103,7 @@ fn now() -> String {
         .unwrap_or_default()
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -124,8 +152,10 @@ impl LocalSource {
     }
 
     fn finish(conn: Connection, key: Key) -> Result<Self> {
+        migrate(&conn)?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")
             .map_err(db)?;
+        history::purge(&conn)?;
         Ok(LocalSource {
             conn: Mutex::new(conn),
             key,
@@ -173,15 +203,63 @@ impl LocalSource {
             .key
             .open(id.as_bytes(), sealed)
             .ok_or_else(|| Error::Database("secret illisible".into()))?;
-        serde_json::from_slice(&plain).map_err(|e| Error::Database(e.to_string()))
+        Self::parse_secrets(&plain)
     }
-}
 
-impl DataSource for LocalSource {
-    fn tree(&self) -> Result<Tree> {
-        let conn = self.conn.lock().unwrap();
+    fn parse_secrets(plain: &[u8]) -> Result<Secrets> {
+        serde_json::from_slice(plain).map_err(|e| Error::Database(e.to_string()))
+    }
+
+    /// Creates or updates a credential; the version that loses a secret goes to
+    /// the history. To be called in a transaction.
+    fn write_credential(
+        &self,
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        (username, domain): (&str, &str),
+        notes: &str,
+        secrets: &Secrets,
+    ) -> Result<()> {
+        let seal_json = |s: &Secrets| {
+            serde_json::to_vec(s)
+                .map(zeroize::Zeroizing::new)
+                .map_err(|e| Error::Database(e.to_string()))
+        };
+        let ts = now();
+        let old = match Self::credential(conn, id) {
+            Ok((c, sealed)) => Some((c, self.secrets(id, &sealed)?)),
+            Err(Error::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some((c, before)) = &old {
+            let changed = before.changed(secrets);
+            if changed & before.flags() != 0 {
+                credhistory::push(conn, &self.key, c, &seal_json(before)?, changed, &ts)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO credentials(id, name, username, domain, notes, flags, secrets, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(id) DO UPDATE SET name=?2, username=?3, domain=?4, notes=?5, flags=?6, secrets=?7, updated_at=?8",
+            params![
+                id,
+                name,
+                username,
+                domain,
+                notes,
+                secrets.flags(),
+                self.key.seal(id.as_bytes(), &seal_json(secrets)?),
+                ts
+            ],
+        )
+        .map_err(db)?;
+        Ok(())
+    }
+
+    fn read_tree(conn: &Connection) -> Result<Tree> {
         let mut st = conn
-            .prepare("SELECT id, parent_id, name, credentials, created_at, updated_at FROM folders")
+            .prepare("SELECT id, parent_id, name, credentials, created_at, updated_at, settings FROM folders")
             .map_err(db)?;
         let folders = st
             .query_map([], |r| {
@@ -190,6 +268,7 @@ impl DataSource for LocalSource {
                     parent_id: r.get(1)?,
                     name: r.get(2)?,
                     credentials: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                    settings: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
                     created_at: r.get(4)?,
                     updated_at: r.get(5)?,
                 })
@@ -228,13 +307,20 @@ impl DataSource for LocalSource {
             .map_err(db)?;
         Ok(Tree { folders, entries })
     }
+}
+
+impl DataSource for LocalSource {
+    fn tree(&self) -> Result<Tree> {
+        Self::read_tree(&self.conn.lock().unwrap())
+    }
 
     fn save_folder(&self, folder: &Folder) -> Result<Folder> {
         let name = folder.name.trim();
         if name.is_empty() {
             return Err(Error::Invalid("le nom du dossier est obligatoire".into()));
         }
-        let conn = self.conn.lock().unwrap();
+        let guard = self.conn.lock().unwrap();
+        let conn = guard.unchecked_transaction().map_err(db)?;
         let id = if folder.id.is_empty() { new_id() } else { folder.id.clone() };
         // Refuse a parent that does not exist or lies inside the folder itself.
         let mut cursor = folder.parent_id.clone();
@@ -251,43 +337,42 @@ impl DataSource for LocalSource {
                 .ok_or_else(|| Error::Invalid("dossier parent introuvable".into()))?;
         }
         let creds = serde_json::to_string(&folder.credentials).unwrap_or_else(|_| "{}".into());
+        let mut settings = folder.settings.clone();
+        crate::organize::normalize(&mut settings, true)?;
+        let settings = serde_json::Value::Object(settings).to_string();
         let ts = now();
+        let item = Item::Folder(id.clone());
+        let before = if folder.id.is_empty() {
+            None
+        } else {
+            Some(history::before(Self::read_tree(&conn)?, &item)?)
+        };
         if folder.id.is_empty() {
             conn.execute(
-                "INSERT INTO folders(id, parent_id, name, credentials, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![id, folder.parent_id, name, creds, ts],
+                "INSERT INTO folders(id, parent_id, name, credentials, created_at, updated_at, settings) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                params![id, folder.parent_id, name, creds, ts, settings],
             )
             .map_err(db)?;
         } else if conn
             .execute(
-                "UPDATE folders SET parent_id = ?2, name = ?3, credentials = ?4, updated_at = ?5 WHERE id = ?1",
-                params![id, folder.parent_id, name, creds, ts],
+                "UPDATE folders SET parent_id = ?2, name = ?3, credentials = ?4, updated_at = ?5, settings = ?6 WHERE id = ?1",
+                params![id, folder.parent_id, name, creds, ts, settings],
             )
             .map_err(db)?
             == 0
         {
             return Err(Error::NotFound);
         }
-        drop(conn);
-        self.tree()?.folders.into_iter().find(|f| f.id == id).ok_or(Error::NotFound)
+        let tree = Self::read_tree(&conn)?;
+        if let Some(before) = before {
+            history::record(&conn, &item, before, tree.clone())?;
+        }
+        conn.commit().map_err(db)?;
+        tree.folders.into_iter().find(|f| f.id == id).ok_or(Error::NotFound)
     }
 
     fn delete_folder(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let used: i64 = conn
-            .query_row(
-                "SELECT (SELECT count(*) FROM folders WHERE parent_id = ?1) + (SELECT count(*) FROM entries WHERE folder_id = ?1)",
-                [id],
-                |r| r.get(0),
-            )
-            .map_err(db)?;
-        if used > 0 {
-            return Err(Error::Invalid("le dossier n'est pas vide".into()));
-        }
-        match conn.execute("DELETE FROM folders WHERE id = ?1", [id]).map_err(db)? {
-            0 => Err(Error::NotFound),
-            _ => Ok(()),
-        }
+        history::trash_folder(&self.conn.lock().unwrap(), id)
     }
 
     fn save_entry(&self, e: &Entry) -> Result<Entry> {
@@ -297,7 +382,8 @@ impl DataSource for LocalSource {
         if e.kind != Kind::Web && e.host.trim().is_empty() {
             return Err(Error::Invalid("l'hôte est obligatoire".into()));
         }
-        let conn = self.conn.lock().unwrap();
+        let guard = self.conn.lock().unwrap();
+        let conn = guard.unchecked_transaction().map_err(db)?;
         if let Some(f) = &e.folder_id {
             if !Self::folder_exists(&conn, f)? {
                 return Err(Error::Invalid("dossier introuvable".into()));
@@ -307,7 +393,15 @@ impl DataSource for LocalSource {
             Self::credential(&conn, c).map_err(|_| Error::Invalid("identifiant introuvable".into()))?;
         }
         let id = if e.id.is_empty() { new_id() } else { e.id.clone() };
-        let settings = serde_json::to_string(&e.settings).unwrap_or_else(|_| "{}".into());
+        let item = Item::Entry(id.clone());
+        let before = if e.id.is_empty() {
+            None
+        } else {
+            Some(history::before(Self::read_tree(&conn)?, &item)?)
+        };
+        let mut settings = e.settings.clone();
+        crate::organize::normalize(&mut settings, false)?;
+        let settings = serde_json::Value::Object(settings).to_string();
         let ts = now();
         let p = params![
             id,
@@ -336,21 +430,16 @@ impl DataSource for LocalSource {
         if n == 0 {
             return Err(Error::NotFound);
         }
-        drop(conn);
-        self.tree()?.entries.into_iter().find(|x| x.id == id).ok_or(Error::NotFound)
+        let tree = Self::read_tree(&conn)?;
+        if let Some(before) = before {
+            history::record(&conn, &item, before, tree.clone())?;
+        }
+        conn.commit().map_err(db)?;
+        tree.entries.into_iter().find(|x| x.id == id).ok_or(Error::NotFound)
     }
 
     fn delete_entry(&self, id: &str) -> Result<()> {
-        match self
-            .conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM entries WHERE id = ?1", [id])
-            .map_err(db)?
-        {
-            0 => Err(Error::NotFound),
-            _ => Ok(()),
-        }
+        history::trash_entry(&self.conn.lock().unwrap(), id)
     }
 
     fn credentials(&self) -> Result<Vec<Credential>> {
@@ -388,27 +477,38 @@ impl DataSource for LocalSource {
                 *slot = v.clone();
             }
         }
-        let mut plain = serde_json::to_vec(&secrets).map_err(|e| Error::Database(e.to_string()))?;
-        let sealed = self.key.seal(id.as_bytes(), &plain);
-        plain.zeroize();
-        let ts = now();
-        conn.execute(
-            "INSERT INTO credentials(id, name, username, domain, notes, flags, secrets, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
-             ON CONFLICT(id) DO UPDATE SET name=?2, username=?3, domain=?4, notes=?5, flags=?6, secrets=?7, updated_at=?8",
-            params![
-                id,
-                input.name.trim(),
-                input.username.trim(),
-                input.domain.trim(),
-                input.notes,
-                secrets.flags(),
-                sealed,
-                ts
-            ],
-        )
-        .map_err(db)?;
+        let tx = conn.unchecked_transaction().map_err(db)?;
+        let account = (input.username.trim(), input.domain.trim());
+        self.write_credential(&tx, &id, input.name.trim(), account, &input.notes, &secrets)?;
+        tx.commit().map_err(db)?;
         Self::credential(&conn, &id).map(|(c, _)| c)
+    }
+
+    fn credential_history(&self, id: &str) -> Result<Vec<CredentialVersion>> {
+        let conn = self.conn.lock().unwrap();
+        Self::credential(&conn, id)?;
+        credhistory::list(&conn, id)
+    }
+
+    fn reveal_version(&self, id: &str, version: &str, field: SecretField) -> Result<String> {
+        let (_, _, plain) = credhistory::open(&self.conn.lock().unwrap(), &self.key, id, version)?;
+        Ok(Self::parse_secrets(&plain)?.get(field).to_owned())
+    }
+
+    fn restore_credential_version(&self, id: &str, version: &str) -> Result<Credential> {
+        let conn = self.conn.lock().unwrap();
+        let (current, _) = Self::credential(&conn, id)?;
+        let (username, domain, plain) = credhistory::open(&conn, &self.key, id, version)?;
+        let secrets = Self::parse_secrets(&plain)?;
+        let tx = conn.unchecked_transaction().map_err(db)?;
+        credhistory::remove(&tx, id, version)?;
+        self.write_credential(&tx, id, &current.name, (&username, &domain), &current.notes, &secrets)?;
+        tx.commit().map_err(db)?;
+        Self::credential(&conn, id).map(|(c, _)| c)
+    }
+
+    fn purge_history(&self, id: &str) -> Result<()> {
+        credhistory::purge(&self.conn.lock().unwrap(), id)
     }
 
     fn delete_credential(&self, id: &str) -> Result<()> {
@@ -419,10 +519,7 @@ impl DataSource for LocalSource {
         if used > 0 {
             return Err(Error::Invalid(format!("identifiant utilisé par {used} entrée(s)")));
         }
-        match conn.execute("DELETE FROM credentials WHERE id = ?1", [id]).map_err(db)? {
-            0 => Err(Error::NotFound),
-            _ => Ok(()),
-        }
+        history::trash_credential(&conn, id)
     }
 
     fn attachments(&self, entry_id: &str) -> Result<Vec<Attachment>> {
@@ -513,7 +610,10 @@ impl DataSource for LocalSource {
     fn saved_commands(&self) -> Result<Vec<SavedCommand>> {
         let conn = self.conn.lock().unwrap();
         let mut st = conn
-            .prepare("SELECT id, name, command, sudo, created_at, updated_at FROM saved_commands ORDER BY name COLLATE NOCASE")
+            .prepare(
+                "SELECT id, name, command, sudo, description, category, enter, shortcut, created_at, updated_at
+                 FROM saved_commands ORDER BY name COLLATE NOCASE",
+            )
             .map_err(db)?;
         let rows = st
             .query_map([], |r| {
@@ -522,8 +622,12 @@ impl DataSource for LocalSource {
                     name: r.get(1)?,
                     command: r.get(2)?,
                     sudo: r.get(3)?,
-                    created_at: r.get(4)?,
-                    updated_at: r.get(5)?,
+                    description: r.get(4)?,
+                    category: r.get(5)?,
+                    enter: r.get(6)?,
+                    shortcut: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
                 })
             })
             .map_err(db)?
@@ -544,14 +648,36 @@ impl DataSource for LocalSource {
             c.id = new_id();
             c.created_at = c.updated_at.clone();
             conn.execute(
-                "INSERT INTO saved_commands(id, name, command, sudo, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![c.id, c.name, c.command, c.sudo, c.updated_at],
+                "INSERT INTO saved_commands(id, name, command, sudo, created_at, updated_at, description, category, enter, shortcut)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    c.id,
+                    c.name,
+                    c.command,
+                    c.sudo,
+                    c.updated_at,
+                    c.description,
+                    c.category,
+                    c.enter,
+                    c.shortcut
+                ],
             )
             .map_err(db)?;
         } else if conn
             .execute(
-                "UPDATE saved_commands SET name = ?2, command = ?3, sudo = ?4, updated_at = ?5 WHERE id = ?1",
-                params![c.id, c.name, c.command, c.sudo, c.updated_at],
+                "UPDATE saved_commands SET name = ?2, command = ?3, sudo = ?4, updated_at = ?5,
+                 description = ?6, category = ?7, enter = ?8, shortcut = ?9 WHERE id = ?1",
+                params![
+                    c.id,
+                    c.name,
+                    c.command,
+                    c.sudo,
+                    c.updated_at,
+                    c.description,
+                    c.category,
+                    c.enter,
+                    c.shortcut
+                ],
             )
             .map_err(db)?
             == 0
@@ -593,18 +719,26 @@ impl DataSource for LocalSource {
         crate::admin::merge(self, keep, others)
     }
 
-    fn import_preview(&self, data: &[u8]) -> Result<crate::admin::ImportPlan> {
-        crate::rdmimport::parse(data)
+    fn import_preview(&self, data: &[u8], opt: &crate::admin::ImportOptions) -> Result<crate::admin::ImportPlan> {
+        crate::imports::parse(data, opt)
+    }
+
+    fn export_inventory(&self, format: &str, secrets: bool) -> Result<Vec<u8>> {
+        crate::inventory::export(self, format, secrets)
     }
 
     fn import_apply(&self, data: &[u8], opt: &crate::admin::ImportOptions) -> Result<crate::admin::ImportResult> {
-        crate::rdmimport::apply(self, &crate::rdmimport::parse(data)?, opt)
+        crate::rdmimport::apply(self, &crate::imports::parse(data, opt)?, opt)
     }
 
     fn workspaces(&self) -> Result<Vec<Workspace>> {
         let conn = self.conn.lock().unwrap();
+        // Entries in the trash are left out, and come back when restored.
         let mut st = conn
-            .prepare("SELECT id, name, entry_ids FROM workspaces ORDER BY name COLLATE NOCASE")
+            .prepare(
+                "SELECT id, name, (SELECT json_group_array(value) FROM (SELECT value FROM json_each(entry_ids)
+                   WHERE value IN (SELECT id FROM entries) ORDER BY key)) FROM workspaces ORDER BY name COLLATE NOCASE",
+            )
             .map_err(db)?;
         let rows = st
             .query_map([], |r| {
@@ -657,12 +791,28 @@ impl DataSource for LocalSource {
     fn reveal(&self, credential_id: &str, field: SecretField) -> Result<String> {
         let conn = self.conn.lock().unwrap();
         let (_, sealed) = Self::credential(&conn, credential_id)?;
-        let s = self.secrets(credential_id, &sealed)?;
-        Ok(match field {
-            SecretField::Password => s.password.clone(),
-            SecretField::PrivateKey => s.private_key.clone(),
-            SecretField::Passphrase => s.passphrase.clone(),
-            SecretField::Totp => s.totp.clone(),
-        })
+        Ok(self.secrets(credential_id, &sealed)?.get(field).to_owned())
     }
+}
+
+/// Idempotent schema upgrades of older local databases.
+fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(history::SCHEMA).map_err(db)?;
+    // Après la corbeille : ses déclencheurs s'y réfèrent.
+    conn.execute_batch(credhistory::SCHEMA).map_err(db)?;
+    let folders = [("settings", "TEXT NOT NULL DEFAULT '{}'")];
+    for (table, columns) in [("folders", &folders[..]), ("saved_commands", &SNIPPET_COLUMNS[..])] {
+        for (name, kind) in columns {
+            let present: i64 = conn
+                .query_row("SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2", [table, name], |r| {
+                    r.get(0)
+                })
+                .map_err(db)?;
+            if present == 0 {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))
+                    .map_err(db)?;
+            }
+        }
+    }
+    Ok(())
 }

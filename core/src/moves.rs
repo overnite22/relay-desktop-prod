@@ -37,7 +37,7 @@ fn parent(tree: &Tree, item: &Item) -> Option<String> {
 
 /// True when one of the folders of `items` (other than `item`) contains `item`:
 /// it moves or disappears with that folder.
-fn carried(tree: &Tree, items: &[Item], item: &Item) -> bool {
+pub(crate) fn carried(tree: &Tree, items: &[Item], item: &Item) -> bool {
     let Some(start) = parent(tree, item) else {
         return false;
     };

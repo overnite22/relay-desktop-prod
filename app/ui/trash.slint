@@ -1,0 +1,221 @@
+// Corbeille et historique des versions : contenu des dialogues « trash » et
+// « history » d'app.slint. Les données passent par la globale Recycle
+// (app/src/trash.rs) ; les couleurs du thème sont fournies par app.slint.
+import { Button, LineEdit, CheckBox, ListView, ScrollView } from "std-widgets.slint";
+
+export struct TrashRow { kind: string, name: string, detail: string, origin: string, lost: bool, at: string, by: string, expires: string }
+export struct VersionRow { at: string, user: string, changed: string }
+export struct VersionFieldRow { label: string, old: string, current: string, changed: bool }
+
+export global Recycle {
+    // La source a une corbeille (coffre local, serveur récent).
+    in-out property <bool> available;
+    in property <[TrashRow]> rows;
+    in-out property <int> selected: -1;
+    in-out property <string> search;
+    in-out property <string> days;
+    // Durée enregistrée, pour n'activer « Appliquer » qu'en cas de changement.
+    in-out property <string> saved-days;
+    in-out property <int> count;
+    in-out property <string> empty-text;
+    in property <[VersionRow]> versions;
+    in-out property <int> version: -1;
+    in property <[VersionFieldRow]> fields;
+    in-out property <bool> all-fields;
+    in-out property <bool> can-restore;
+    in-out property <string> fields-text;
+    // Question à confirmer dans le dialogue même, et libellé de son bouton.
+    in-out property <string> ask;
+    in-out property <string> ask-ok;
+    callback act(string);
+}
+
+component Row inherits Rectangle {
+    in property <bool> selected;
+    in property <color> selection;
+    in property <color> hover;
+    in property <string> label;
+    callback chosen();
+    background: root.selected ? root.selection : ta.has-hover ? root.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: root.label;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.chosen(); }
+    ta := TouchArea { clicked => { root.chosen(); } }
+    @children
+}
+
+component Cell inherits Text {
+    vertical-alignment: center;
+    overflow: elide;
+    font-size: 12px;
+}
+
+// Confirmation affichée à la place des boutons du dialogue.
+component AskBar inherits HorizontalLayout {
+    in property <bool> busy;
+    spacing: 8px;
+    Text { text: Recycle.ask; color: #f0883e; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+    VerticalLayout { alignment: center; Button { text: "Annuler"; clicked => { Recycle.act("no"); } } }
+    VerticalLayout { alignment: center; Button { text: Recycle.ask-ok; primary: true; enabled: !root.busy; clicked => { Recycle.act("yes"); } } }
+}
+
+export component TrashView inherits VerticalLayout {
+    in property <bool> busy;
+    in property <color> text;
+    in property <color> muted;
+    in property <color> border;
+    in property <color> selection;
+    in property <color> hover;
+    property <bool> chosen: Recycle.selected >= 0 && Recycle.selected < Recycle.rows.length;
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Rechercher dans la corbeille…";
+            text <=> Recycle.search;
+            edited => { Recycle.act("search"); }
+        }
+        Text { text: "Purge automatique après"; color: root.text; vertical-alignment: center; }
+        LineEdit { width: 64px; text <=> Recycle.days; input-type: number; accepted => { Recycle.act("days"); } }
+        Text { text: "jours (0 = jamais)"; color: root.text; vertical-alignment: center; }
+        Button { text: "Appliquer"; enabled: !root.busy && Recycle.days != Recycle.saved-days; clicked => { Recycle.act("days"); } }
+    }
+    HorizontalLayout {
+        padding-left: 36px;
+        padding-right: 10px;
+        spacing: 10px;
+        Cell { text: "Nom"; width: 190px; color: root.muted; }
+        Cell { text: "Détail"; horizontal-stretch: 1; min-width: 60px; color: root.muted; }
+        Cell { text: "Emplacement d'origine"; width: 200px; color: root.muted; }
+        Cell { text: "Supprimé le"; width: 112px; color: root.muted; }
+        Cell { text: "Par"; width: 110px; color: root.muted; }
+        Cell { text: "Purge le"; width: 74px; color: root.muted; }
+    }
+    Rectangle {
+        height: 320px;
+        border-width: 1px;
+        border-color: root.border;
+        border-radius: 4px;
+        ListView {
+            for r[i] in Recycle.rows: Row {
+                height: 27px;
+                selected: i == Recycle.selected;
+                selection: root.selection;
+                hover: root.hover;
+                label: r.name;
+                chosen => { Recycle.selected = i; Recycle.act("select"); }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    Image {
+                        width: 16px;
+                        source: r.kind == "folder" ? @image-url("icons/folder.svg") : r.kind == "credential" ? @image-url("icons/key-round.svg") : @image-url("icons/server.svg");
+                        colorize: r.kind == "folder" ? #e3b341 : r.kind == "credential" ? #d29922 : #58a6ff;
+                        accessible-role: none;
+                    }
+                    Cell { text: r.name; width: 190px; font-size: 13px; color: root.text; }
+                    Cell { text: r.detail; horizontal-stretch: 1; min-width: 60px; color: root.muted; }
+                    Cell { text: r.origin; width: 200px; color: r.lost ? #f0883e : root.muted; }
+                    Cell { text: r.at; width: 112px; color: root.text; }
+                    Cell { text: r.by; width: 110px; color: root.muted; }
+                    Cell { text: r.expires; width: 74px; color: root.muted; }
+                }
+            }
+        }
+        if Recycle.rows.length == 0: Text { text: Recycle.empty-text; color: root.muted; }
+    }
+    if Recycle.ask != "": AskBar { busy: root.busy; }
+    if Recycle.ask == "": HorizontalLayout {
+        spacing: 8px;
+        Button { text: "Restaurer"; primary: true; enabled: !root.busy && root.chosen; clicked => { Recycle.act("restore"); } }
+        Button { text: "Supprimer définitivement"; enabled: !root.busy && root.chosen; clicked => { Recycle.act("delete"); } }
+        Text { text: Recycle.count + " élément(s)"; color: root.muted; vertical-alignment: center; horizontal-stretch: 1; horizontal-alignment: right; }
+        Button { text: "Vider la corbeille"; enabled: !root.busy && Recycle.count > 0; clicked => { Recycle.act("empty"); } }
+    }
+}
+
+export component HistoryView inherits VerticalLayout {
+    in property <bool> busy;
+    in property <color> text;
+    in property <color> muted;
+    in property <color> border;
+    in property <color> selection;
+    in property <color> hover;
+    spacing: 10px;
+    HorizontalLayout {
+        height: 380px;
+        spacing: 10px;
+        Rectangle {
+            width: 270px;
+            border-width: 1px;
+            border-color: root.border;
+            border-radius: 4px;
+            ListView {
+                for v[i] in Recycle.versions: Row {
+                    height: 62px;
+                    selected: i == Recycle.version;
+                    selection: root.selection;
+                    hover: root.hover;
+                    label: v.at + ", " + v.changed;
+                    chosen => { Recycle.version = i; Recycle.act("version"); }
+                    VerticalLayout {
+                        padding: 7px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 2px;
+                        Text { text: "Avant le " + v.at; color: root.text; font-weight: 600; font-size: 13px; }
+                        Text { text: v.user; color: root.muted; font-size: 11px; overflow: elide; }
+                        Text { text: v.changed; color: root.text; font-size: 11px; overflow: elide; }
+                    }
+                }
+            }
+        }
+        compared := Rectangle {
+            // Largeur fixe : colonnes alignées même quand une valeur passe à la ligne.
+            property <length> column: (root.width - 502px) / 2;
+            horizontal-stretch: 1;
+            border-width: 1px;
+            border-color: root.border;
+            border-radius: 4px;
+            VerticalLayout {
+                padding: 1px;
+                HorizontalLayout {
+                    height: 28px;
+                    padding-left: 10px;
+                    padding-right: 20px;
+                    spacing: 10px;
+                    Cell { text: "Champ"; width: 170px; color: root.muted; }
+                    Cell { text: "Cette version"; width: compared.column; color: root.muted; }
+                    Cell { text: "Version actuelle"; width: compared.column; color: root.muted; }
+                }
+                Rectangle { height: 1px; background: root.border; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        for f in Recycle.fields: HorizontalLayout {
+                            padding: 5px;
+                            padding-left: 10px;
+                            padding-right: 20px;
+                            spacing: 10px;
+                            Text { text: f.label; width: 170px; wrap: word-wrap; font-size: 12px; font-weight: f.changed ? 600 : 400; color: root.text; }
+                            Text { text: f.old; width: compared.column; wrap: word-wrap; font-size: 12px; color: f.changed ? #d29922 : root.text; }
+                            Text { text: f.current; width: compared.column; wrap: word-wrap; font-size: 12px; color: root.text; }
+                        }
+                        if Recycle.fields.length == 0: Text { height: 60px; text: Recycle.fields-text; color: root.muted; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+    if Recycle.ask != "": AskBar { busy: root.busy; }
+    if Recycle.ask == "": HorizontalLayout {
+        spacing: 8px;
+        Button { text: "Restaurer cette version"; primary: true; enabled: !root.busy && Recycle.can-restore; clicked => { Recycle.act("restore-version"); } }
+        CheckBox { text: "Afficher aussi les champs identiques"; checked <=> Recycle.all-fields; toggled => { Recycle.act("version"); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}

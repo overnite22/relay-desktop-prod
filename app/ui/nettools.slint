@@ -1,0 +1,202 @@
+// Outils réseau et Wake-on-LAN (logique : app/src/nettools.rs).
+import { Button, CheckBox, LineEdit, ListView } from "std-widgets.slint";
+import { Tone, Labeled, Hint } from "tones.slint";
+
+// Ligne de résultat ; status : 0 neutre, 1 bon, 2 mauvais, 3 à surveiller.
+export struct NetRow { a: string, b: string, c: string, d: string, status: int }
+// Mesure du ping : hauteur de 0 à 1.
+export struct PingBar { level: float, lost: bool, label: string }
+
+export global NetTools {
+    // 0 DNS, 1 ping, 2 traceroute, 3 ports, 4 certificat TLS, 5 Wake-on-LAN.
+    in-out property <int> tool;
+    in-out property <string> host;
+    in-out property <string> ports;
+    in-out property <string> tls-port: "443";
+    in-out property <bool> tls-rdp;
+    in-out property <string> mac;
+    in-out property <string> broadcast;
+    in property <bool> running;
+    in property <string> summary;
+    in property <string> error;
+    in property <[string]> head;
+    in property <[NetRow]> rows;
+    in property <[PingBar]> bars;
+    in property <string> scale;
+    // Entrée d'où viennent les réglages ("" : adresse libre).
+    in property <string> entry-name;
+    // L'entrée ou la sélection a une adresse MAC.
+    in property <bool> can-wake;
+    // Sessions en attente du démarrage de leur machine.
+    in property <[string]> waiting;
+    // Éditeur d'entrée, section « Réseau ».
+    in-out property <string> e-mac;
+    in-out property <string> e-broadcast;
+    in-out property <bool> e-before-open;
+    // "open", "start", "stop", "tool", "copy", "wake", "wake-open", "open-now", "cancel-wait", "close".
+    callback act(string);
+}
+
+component Cell inherits Text {
+    vertical-alignment: center;
+    overflow: elide;
+    color: Tone.text;
+    font-size: 12px;
+}
+
+component PingGraph inherits Rectangle {
+    height: 96px;
+    property <int> over: -1;
+    Text { x: 0; y: 0; text: NetTools.scale; color: Tone.muted; font-size: 11px; }
+    Text { x: 0; y: parent.height - self.height; text: "0"; color: Tone.muted; font-size: 11px; }
+    plot := Rectangle {
+        x: 52px;
+        width: parent.width - 52px;
+        property <length> step: self.width / 60;
+        Rectangle { y: 0; height: 1px; background: Tone.border.with-alpha(0.5); }
+        Rectangle { y: parent.height - 1px; height: 1px; background: Tone.border; }
+        for b[i] in NetTools.bars: Rectangle {
+            x: i * plot.step;
+            width: plot.step;
+            bar := Rectangle {
+                x: 1px;
+                width: max(2px, parent.width - 2px);
+                height: b.lost ? 6px : max(2px, b.level * (parent.height - 1px));
+                y: parent.height - 1px - self.height;
+                border-top-left-radius: min(4px, self.height);
+                border-top-right-radius: min(4px, self.height);
+                background: b.lost ? Tone.bad : Tone.accent;
+                opacity: root.over < 0 || root.over == i ? 1 : 0.55;
+            }
+            TouchArea { changed has-hover => { if (self.has-hover) { root.over = i; } else if (root.over == i) { root.over = -1; } } }
+        }
+        if root.over >= 0 && root.over < NetTools.bars.length: Rectangle {
+            x: min(max(0px, root.over * plot.step - self.width / 2), plot.width - self.width);
+            y: 2px;
+            width: tip.preferred-width + 12px;
+            height: 20px;
+            background: Tone.hover;
+            border-width: 1px;
+            border-color: Tone.border;
+            border-radius: 3px;
+            tip := Text { text: NetTools.bars[root.over].label; color: Tone.text; font-size: 11px; }
+        }
+    }
+}
+
+export component NetToolsView inherits VerticalLayout {
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 8px;
+        Labeled {
+            label: "Hôte ou adresse IP";
+            horizontal-stretch: 1;
+            LineEdit {
+                text <=> NetTools.host;
+                // Pas « enabled » : un champ désactivé perd le clavier, donc Échap.
+                read-only: NetTools.running;
+                placeholder-text: "serveur.lan ou 10.0.0.5";
+                init => { self.focus(); }
+                accepted => { if (NetTools.tool != 5 && !NetTools.running) { NetTools.act("start"); } }
+            }
+        }
+        if NetTools.tool != 5: VerticalLayout {
+            alignment: end;
+            Button {
+                text: NetTools.running ? "Arrêter" : "Démarrer";
+                primary: !NetTools.running;
+                clicked => { NetTools.act(NetTools.running ? "stop" : "start"); }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 6px;
+        for t[i] in ["DNS", "Ping", "Traceroute", "Ports", "Certificat TLS", "Wake-on-LAN"]: Button {
+            text: t;
+            primary: NetTools.tool == i;
+            clicked => { NetTools.tool = i; NetTools.act("tool"); }
+        }
+    }
+    if NetTools.tool == 3: Labeled {
+        label: "Ports à tester (100 au plus ; plages acceptées : 8000-8010)";
+        LineEdit { text <=> NetTools.ports; read-only: NetTools.running; accepted => { if (!NetTools.running) { NetTools.act("start"); } } }
+    }
+    if NetTools.tool == 4: HorizontalLayout {
+        spacing: 14px;
+        alignment: start;
+        Labeled { label: "Port"; LineEdit { width: 100px; text <=> NetTools.tls-port; input-type: number; read-only: NetTools.running; accepted => { if (!NetTools.running) { NetTools.act("start"); } } } }
+        VerticalLayout { alignment: end; CheckBox { text: "Serveur Bureau à distance (RDP)"; checked <=> NetTools.tls-rdp; enabled: !NetTools.running; } }
+    }
+    if NetTools.tool == 5: VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px;
+            Labeled { label: "Adresse MAC"; horizontal-stretch: 1; LineEdit { text <=> NetTools.mac; placeholder-text: "ex. AA:BB:CC:DD:EE:FF"; accepted => { NetTools.act("start"); } } }
+            Labeled { label: "Adresse de diffusion (facultative)"; horizontal-stretch: 1; LineEdit { text <=> NetTools.broadcast; placeholder-text: "par défaut : 255.255.255.255"; accepted => { NetTools.act("start"); } } }
+            VerticalLayout { alignment: end; Button { text: "Réveiller"; primary: true; enabled: !NetTools.running; clicked => { NetTools.act("start"); } } }
+        }
+        Hint { text: "Le paquet part de ce poste. La diffusion ne sort pas du réseau local : pour un autre sous-réseau, indiquez son adresse de diffusion, si le routeur la laisse passer. Le réveil doit être activé dans le BIOS et sur la carte réseau de la machine."; }
+        Hint { text: "Pour garder ces réglages : modifiez l'entrée, section « Réseau »."; }
+    }
+    if NetTools.error != "": Text { text: NetTools.error; color: Tone.bad; wrap: word-wrap; }
+    if NetTools.summary != "": Text { text: NetTools.summary; color: Tone.text; wrap: word-wrap; }
+    if NetTools.tool == 1: PingGraph { }
+    if NetTools.tool != 5: Rectangle {
+        height: NetTools.tool == 1 ? 180px : 280px;
+        border-width: 1px;
+        border-color: Tone.border;
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 1px;
+            HorizontalLayout {
+                height: 24px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 10px;
+                Cell { text: NetTools.head[0]; width: 130px; color: Tone.muted; }
+                if NetTools.tool == 4: Cell { text: NetTools.head[1]; horizontal-stretch: 1; color: Tone.muted; }
+                if NetTools.tool != 4: Cell { text: NetTools.head[1]; width: 250px; color: Tone.muted; }
+                if NetTools.tool != 4: Cell { text: NetTools.head[2]; horizontal-stretch: 1; color: Tone.muted; }
+                if NetTools.tool != 4: Cell { text: NetTools.head[3]; width: 150px; color: Tone.muted; }
+            }
+            Rectangle { height: 1px; background: Tone.border; }
+            ListView {
+                for r in NetTools.rows: HorizontalLayout {
+                    height: 24px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    Cell { text: r.a; width: 130px; color: NetTools.tool == 4 ? Tone.muted : Tone.text; }
+                    if NetTools.tool == 4: Cell { text: r.b; horizontal-stretch: 1; color: r.status == 2 ? Tone.bad : r.status == 1 ? Tone.good : Tone.text; }
+                    if NetTools.tool != 4: Cell { text: r.b; width: 250px; }
+                    if NetTools.tool != 4: Cell { text: r.c; horizontal-stretch: 1; color: r.status == 1 ? Tone.good : r.status == 2 ? Tone.bad : r.status == 3 ? Tone.warn : Tone.text; }
+                    if NetTools.tool != 4: Cell { text: r.d; width: 150px; color: Tone.muted; }
+                }
+            }
+        }
+    }
+    if NetTools.tool != 5: HorizontalLayout {
+        alignment: start;
+        Button { text: "Copier les résultats"; enabled: NetTools.rows.length > 0; clicked => { NetTools.act("copy"); } }
+    }
+}
+
+// Attente du démarrage d'une ou plusieurs machines avant d'ouvrir leur session.
+export component WakeWaitView inherits VerticalLayout {
+    spacing: 8px;
+    for w in NetTools.waiting: Text { text: w; color: Tone.text; wrap: word-wrap; }
+    Hint { text: "La session s'ouvrira dès que le port répondra ; le paquet de réveil est renvoyé toutes les 15 secondes."; }
+}
+
+// Section « Réseau » de l'éditeur d'entrée.
+export component WakeSettings inherits VerticalLayout {
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 10px;
+        Labeled { label: "Adresse MAC (Wake-on-LAN)"; horizontal-stretch: 1; LineEdit { text <=> NetTools.e-mac; placeholder-text: "ex. AA:BB:CC:DD:EE:FF"; } }
+        Labeled { label: "Adresse de diffusion (facultative)"; horizontal-stretch: 1; LineEdit { text <=> NetTools.e-broadcast; placeholder-text: "par défaut : 255.255.255.255"; } }
+    }
+    CheckBox { text: "Réveiller, puis attendre que le port réponde avant d'ouvrir"; checked <=> NetTools.e-before-open; enabled: NetTools.e-mac != ""; }
+    Hint { text: "Si la machine répond déjà, la session s'ouvre aussitôt, sans paquet de réveil. L'adresse de diffusion sert à joindre un autre sous-réseau (par exemple 203.0.113.255)."; }
+}

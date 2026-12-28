@@ -1,0 +1,110 @@
+// Générateur de mots de passe (dialogue « passgen », logique : app/src/passgen.rs).
+import { Button, CheckBox, LineEdit, Slider } from "std-widgets.slint";
+import { Tone, Labeled, Hint } from "tones.slint";
+
+export global PassGen {
+    // 0 : mot de passe, 1 : phrase de passe.
+    in-out property <int> mode;
+    in-out property <float> length: 20;
+    in-out property <bool> lower: true;
+    in-out property <bool> upper: true;
+    in-out property <bool> digits: true;
+    in-out property <bool> symbols: true;
+    in-out property <bool> readable: true;
+    in-out property <float> words: 6;
+    in-out property <string> separator: "-";
+    in-out property <bool> capitalize;
+    in-out property <bool> digit;
+    in property <string> result;
+    in property <string> strength;
+    in property <int> level;
+    in property <string> error;
+    in property <string> info;
+    // Ouvert depuis le champ mot de passe d'un identifiant.
+    in property <bool> for-credential;
+    // "open", "credential", "run", "copy", "use", "close".
+    callback act(string);
+}
+
+export component PassGenView inherits VerticalLayout {
+    spacing: 12px;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 6px;
+        Button { text: "Mot de passe"; primary: PassGen.mode == 0; clicked => { PassGen.mode = 0; PassGen.act("run"); } }
+        Button { text: "Phrase de passe"; primary: PassGen.mode == 1; clicked => { PassGen.mode = 1; PassGen.act("run"); } }
+    }
+    Rectangle {
+        background: Tone.panel;
+        border-width: 1px;
+        border-color: Tone.border;
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 12px;
+            Text {
+                text: PassGen.result;
+                font-family: "Consolas";
+                font-size: 16px;
+                color: Tone.text;
+                wrap: char-wrap;
+                min-height: 44px;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: "Résultat";
+            }
+        }
+    }
+    if PassGen.error != "": Text { text: PassGen.error; color: Tone.bad; wrap: word-wrap; }
+    if PassGen.error == "": HorizontalLayout {
+        spacing: 8px;
+        for i in 4: Rectangle {
+            width: 34px;
+            height: 6px;
+            y: 6px;
+            border-radius: 3px;
+            background: i > PassGen.level ? Tone.border : PassGen.level == 0 ? Tone.bad : PassGen.level == 1 ? Tone.warn : Tone.good;
+        }
+        Text { text: PassGen.strength; color: Tone.text; vertical-alignment: center; horizontal-stretch: 1; }
+    }
+    if PassGen.mode == 0: VerticalLayout {
+        spacing: 8px;
+        Labeled {
+            label: "Longueur : " + round(PassGen.length) + " caractères";
+            Slider { minimum: 6; maximum: 128; step: 1; value <=> PassGen.length; changed => { PassGen.act("run"); } }
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            CheckBox { text: "Minuscules"; checked <=> PassGen.lower; toggled => { PassGen.act("run"); } }
+            CheckBox { text: "Majuscules"; checked <=> PassGen.upper; toggled => { PassGen.act("run"); } }
+            CheckBox { text: "Chiffres"; checked <=> PassGen.digits; toggled => { PassGen.act("run"); } }
+            CheckBox { text: "Symboles"; checked <=> PassGen.symbols; toggled => { PassGen.act("run"); } }
+        }
+        CheckBox { text: "Exclure les caractères ambigus (0 O o 1 l I)"; checked <=> PassGen.readable; toggled => { PassGen.act("run"); } }
+    }
+    if PassGen.mode == 1: VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 14px;
+            Labeled {
+                horizontal-stretch: 1;
+                label: "Nombre de mots : " + round(PassGen.words);
+                Slider { minimum: 3; maximum: 12; step: 1; value <=> PassGen.words; changed => { PassGen.act("run"); } }
+            }
+            Labeled { label: "Séparateur"; LineEdit { width: 90px; text <=> PassGen.separator; edited => { PassGen.act("run"); } } }
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            alignment: start;
+            CheckBox { text: "Majuscule à chaque mot"; checked <=> PassGen.capitalize; toggled => { PassGen.act("run"); } }
+            CheckBox { text: "Ajouter un chiffre"; checked <=> PassGen.digit; toggled => { PassGen.act("run"); } }
+        }
+        Hint { text: "Mots tirés au hasard dans une liste française de 2048 mots sans accent."; }
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Button { text: "Générer un autre"; clicked => { PassGen.act("run"); } }
+        Button { text: "Copier"; enabled: PassGen.error == ""; clicked => { PassGen.act("copy"); } }
+    }
+    if PassGen.info != "": Hint { text: PassGen.info; }
+}

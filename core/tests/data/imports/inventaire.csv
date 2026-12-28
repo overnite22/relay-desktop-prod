@@ -1,0 +1,6 @@
+Nom;Protocole;Hôte;Port;Utilisateur;Mot de passe;Dossier;Notes;URL
+srv-lab-01;RDP;203.0.113.30;;LAB\admin;Csv-Synth-06;Labo/Windows;Contrôleur;
+srv-lab-02;ssh;203.0.113.31:2222;;root;;Labo/Linux;"Note ; avec séparateur";
+srv-lab-03;;203.0.113.32;5901;;;Labo;;
+Intranet;web;;;;;;;https://intranet.example.com
+vieux;telnet;203.0.113.33;23;;;;;

@@ -1,8 +1,19 @@
 import { Button, LineEdit, ComboBox, CheckBox, TextEdit, ListView, ScrollView, Palette, Slider } from "std-widgets.slint";
+import { Theme, DialogKeys } from "common.slint";
+import { Snip, SnippetForm, SnippetAsk } from "snippets.slint";
+import { Tun, TunnelForm } from "tunnels.slint";
+import { Side, SidePanel } from "side.slint";
+import { Recycle, TrashView, HistoryView } from "trash.slint";
+import { PassGen, PassGenView } from "passgen.slint";
+import { NetTools, NetToolsView, WakeWaitView, WakeSettings } from "nettools.slint";
+import { CredHistory, CredHistoryView } from "credhistory.slint";
+export { Theme, DialogKeys, Snip, Tun, Side, Recycle, PassGen, NetTools, CredHistory }
 
-export struct TreeRow { marked: bool, folder: bool, depth: int, expanded: bool, children: bool, name: string, kind: string, detail: string, status: int, favorite: bool }
+export struct TreeRow { marked: bool, folder: bool, depth: int, expanded: bool, children: bool, name: string, kind: string, detail: string, status: int, favorite: bool, icon: string, tint: color, has-tint: bool }
+// Custom field of an entry (settings.customFields).
+export struct CfRow { name: string, value: string, hidden: bool }
 export struct Field { label: string, value: string }
-export struct SessionTab { title: string, kind: string, state: string }
+export struct SessionTab { title: string, kind: string, state: string, detached: bool }
 export struct CredRow { name: string, username: string, detail: string }
 export struct AvailRow { name: string, path: string, kind: string, endpoint: string, status: int, detail: string }
 export struct AuditRow { at: string, user: string, action: string, target: string, detail: string }
@@ -14,24 +25,6 @@ export struct ListRow { name: string, detail: string, extra: string, status: int
 // Button of an administration list; needs-selection = disabled until a row is chosen.
 export struct AdmAction { label: string, needs-selection: bool }
 
-// Colors of the web version (styles.css), dark and light.
-export global Theme {
-    in-out property <bool> dark: true;
-    out property <color> bg: dark ? #1b1c1f : #f3f4f6;
-    out property <color> bg-elev: dark ? #232428 : #ffffff;
-    out property <color> bg-panel: dark ? #26272b : #fafafa;
-    out property <color> bg-ribbon: dark ? #2b2c31 : #ffffff;
-    out property <color> bg-hover: dark ? #33353b : #e8eef7;
-    out property <color> bg-input: dark ? #1d1e21 : #ffffff;
-    out property <color> bg-title: dark ? #141517 : #e9ebef;
-    out property <color> border: dark ? #3a3c42 : #d0d4db;
-    out property <color> border-soft: dark ? #2f3136 : #e2e5ea;
-    out property <color> text: dark ? #e4e4e7 : #1f2328;
-    out property <color> muted: dark ? #9a9ca5 : #646b75;
-    out property <color> accent: dark ? #2b7de9 : #1f6fd8;
-    out property <color> selection: dark ? #2a4a75 : #cfe2fb;
-}
-
 component Ico inherits Image {
     in property <color> tint: Theme.text;
     width: 16px;
@@ -42,11 +35,15 @@ component Ico inherits Image {
 
 component KindIcon inherits Image {
     in property <string> kind;
+    // Custom icon and colour of an entry or folder (settings.icon / settings.color).
+    in property <string> icon;
+    in property <color> tint;
+    in property <bool> has-tint;
     width: 16px;
     height: 16px;
     accessible-role: none;
-    source: kind == "rdp" ? @image-url("icons/monitor.svg") : kind == "ssh" ? @image-url("icons/square-terminal.svg") : kind == "vnc" ? @image-url("icons/screen-share.svg") : kind == "web" ? @image-url("icons/globe.svg") : kind == "pve" ? @image-url("icons/boxes.svg") : kind == "folder-open" ? @image-url("icons/folder-open.svg") : kind == "credential" ? @image-url("icons/key-round.svg") : @image-url("icons/folder.svg");
-    colorize: kind == "rdp" ? #3b8eea : kind == "ssh" ? #3fb950 : kind == "vnc" ? #a371f7 : kind == "web" ? #f0883e : kind == "pve" ? #e57000 : kind == "credential" ? #d29922 : #e3b341;
+    source: icon == "server" ? @image-url("icons/server.svg") : icon == "monitor" ? @image-url("icons/monitor.svg") : icon == "laptop" ? @image-url("icons/laptop.svg") : icon == "database" ? @image-url("icons/database.svg") : icon == "hard-drive" ? @image-url("icons/hard-drive.svg") : icon == "cloud" ? @image-url("icons/cloud.svg") : icon == "globe" ? @image-url("icons/globe.svg") : icon == "router" ? @image-url("icons/router.svg") : icon == "network" ? @image-url("icons/network.svg") : icon == "shield" ? @image-url("icons/shield.svg") : icon == "lock" ? @image-url("icons/lock.svg") : icon == "printer" ? @image-url("icons/printer.svg") : icon == "terminal" ? @image-url("icons/terminal.svg") : icon == "box" ? @image-url("icons/box.svg") : icon == "cpu" ? @image-url("icons/cpu.svg") : icon == "wifi" ? @image-url("icons/wifi.svg") : icon == "building" ? @image-url("icons/building.svg") : icon == "house" ? @image-url("icons/house.svg") : icon == "star" ? @image-url("icons/star.svg") : icon == "zap" ? @image-url("icons/zap.svg") : kind == "rdp" ? @image-url("icons/monitor.svg") : kind == "ssh" ? @image-url("icons/square-terminal.svg") : kind == "vnc" ? @image-url("icons/screen-share.svg") : kind == "web" ? @image-url("icons/globe.svg") : kind == "pve" ? @image-url("icons/boxes.svg") : kind == "folder-open" ? @image-url("icons/folder-open.svg") : kind == "credential" ? @image-url("icons/key-round.svg") : @image-url("icons/folder.svg");
+    colorize: has-tint ? tint : kind == "rdp" ? #3b8eea : kind == "ssh" ? #3fb950 : kind == "vnc" ? #a371f7 : kind == "web" ? #f0883e : kind == "pve" ? #e57000 : kind == "credential" ? #d29922 : #e3b341;
 }
 
 // Large ribbon button (.rb-large)
@@ -178,10 +175,27 @@ component Dialog inherits Rectangle {
 
     in property <bool> busy;
     in property <length> card-width: 520px;
+    // False when a field of the dialog takes the keyboard itself.
+    in property <bool> autofocus: true;
+    // False when Escape could lose a long text.
+    in property <bool> escape: true;
     callback ok();
     callback cancel();
     background: #00000099;
-    TouchArea { }
+    TouchArea { clicked => { dialog-keys.focus(); } }
+    property <int> tick: DialogKeys.tick;
+    changed tick => { dialog-keys.focus(); }
+    // Keeps the keyboard in the dialog: Escape cancels, Enter validates.
+    dialog-keys := FocusScope {
+    init => { if (root.autofocus) { self.focus(); } }
+    key-pressed(e) => {
+        if (e.text == Key.Escape && root.escape) { root.cancel(); return accept; }
+        if (e.text == Key.Return && root.show-ok && !root.busy) { root.ok(); return accept; }
+        // Tab moves to the next field.
+        if (e.text == Key.Tab || e.text == Key.Backtab) { return reject; }
+        // Window shortcuts (Ctrl+W, F5…) do not apply behind a dialog.
+        accept
+    }
     card := Rectangle {
         width: min(root.width - 40px, root.card-width);
         height: min(root.height - 40px, lay.preferred-height);
@@ -193,6 +207,7 @@ component Dialog inherits Rectangle {
         border-color: Theme.border;
         drop-shadow-blur: 24px;
         drop-shadow-color: #00000080;
+        TouchArea { clicked => { dialog-keys.focus(); } }
         lay := VerticalLayout {
             padding: 20px;
             spacing: 12px;
@@ -207,6 +222,7 @@ component Dialog inherits Rectangle {
 
             }
         }
+    }
     }
 }
 
@@ -399,6 +415,278 @@ component FilesView inherits Rectangle {
     }
 }
 
+// Address bar of a web tab. secure: 0 not encrypted, 1 verified certificate, 2 accepted by the user, 3 not loaded.
+export struct WebInfo { url: string, secure: int, back: bool, forward: bool, loading: bool, zoom: string, can-fill: bool }
+
+component WebButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.text;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    background: ta.has-hover && root.enabled ? Theme.bg-hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    Ico { source: root.icon; tint: root.enabled ? root.tint : Theme.muted.with-alpha(0.45); }
+}
+
+// Address bar over a page (WebView2 is a native window placed below it).
+component WebBar inherits Rectangle {
+    in property <WebInfo> info;
+    callback act(string);
+    // Narrow panes: the zoom and the text about the certificate give way to the address.
+    property <bool> wide: root.width > 620px;
+    height: 36px;
+    background: Theme.bg-panel;
+    clip: true;
+    TouchArea { }
+    HorizontalLayout {
+        padding: 4px;
+        spacing: 2px;
+        WebButton { icon: @image-url("icons/chevron-left.svg"); label: "Page précédente"; enabled: root.info.back; clicked => { root.act("back"); } }
+        WebButton { icon: @image-url("icons/chevron-right.svg"); label: "Page suivante"; enabled: root.info.forward; clicked => { root.act("forward"); } }
+        WebButton { icon: root.info.loading ? @image-url("icons/x.svg") : @image-url("icons/refresh-cw.svg"); label: root.info.loading ? "Arrêter" : "Actualiser"; clicked => { root.act("reload"); } }
+        WebButton { icon: @image-url("icons/house.svg"); label: "Page d'accueil de l'entrée"; clicked => { root.act("home"); } }
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 40px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.bg-input;
+            clip: true;
+            HorizontalLayout {
+                padding-left: 2px;
+                padding-right: 8px;
+                spacing: 2px;
+                WebButton {
+                    width: 26px;
+                    height: 26px;
+                    icon: root.info.secure == 1 ? @image-url("icons/lock.svg") : root.info.secure == 3 ? @image-url("icons/globe.svg") : @image-url("icons/shield.svg");
+                    tint: root.info.secure == 1 ? #3fb950 : root.info.secure == 2 ? #e57000 : root.info.secure == 3 ? Theme.muted : #f85149;
+                    label: root.info.secure == 1 ? "Connexion chiffrée, certificat vérifié" : root.info.secure == 2 ? "Certificat non vérifié, accepté par vous" : root.info.secure == 3 ? "Page non chargée" : "Connexion non chiffrée";
+                    clicked => { root.act("security"); }
+                }
+                if root.info.secure == 2 && root.wide: Text { text: "Certificat non vérifié"; color: #e57000; font-size: 12px; vertical-alignment: center; }
+                if root.info.secure == 2 && root.wide: Rectangle { width: 6px; }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    accessible-role: button;
+                    accessible-label: "Adresse (cliquer pour copier)";
+                    accessible-description: root.info.url;
+                    accessible-action-default => { root.act("copy"); }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.act("copy"); } }
+                    Text { width: parent.width; height: parent.height; text: root.info.url; vertical-alignment: center; overflow: elide; color: Theme.text; font-size: 12px; }
+                }
+            }
+        }
+        Rectangle { width: 4px; }
+        if root.wide: Button { text: "−"; width: 28px; height: 28px; accessible-label: "Zoom arrière"; clicked => { root.act("zoom-out"); } }
+        if root.wide: Button { text: root.info.zoom; width: 62px; height: 28px; accessible-label: "Zoom " + root.info.zoom + " (rétablir 100 %)"; clicked => { root.act("zoom-reset"); } }
+        if root.wide: Button { text: "+"; width: 28px; height: 28px; accessible-label: "Zoom avant"; clicked => { root.act("zoom-in"); } }
+        Button { text: root.wide ? "Remplir l'identifiant" : "Remplir"; accessible-label: "Remplir l'identifiant"; height: 28px; enabled: root.info.can-fill; clicked => { root.act("fill"); } }
+        WebButton { icon: @image-url("icons/external-link.svg"); label: "Ouvrir dans le navigateur"; clicked => { root.act("browser"); } }
+    }
+}
+
+// Pane of the side-by-side view.
+export struct TileInfo { idx: int, title: string, kind: string, state: string, banner: string, closed: bool, image: image, cursor: bool, web: WebInfo, focused: bool, x: length, y: length, w: length, h: length }
+
+// Session shown outside the tab (pane of the side-by-side view, detached window):
+// terminal or console image with its keyboard / mouse input; RDP is a native
+// window placed over it by the application.
+component SessionView inherits Rectangle {
+    in property <string> kind;
+    in property <image> image;
+    in property <float> scale: 1;
+    in property <bool> client-cursor;
+    in property <string> banner;
+    in property <bool> closed;
+    // Takes the keyboard focus when it becomes true, or on request (tick).
+    in property <bool> active;
+    in property <int> focus-tick;
+    // A dialog is open: it keeps the keyboard.
+    in property <bool> blocked;
+    callback activated();
+    callback focus-taken();
+    callback term-key(string, bool, bool, bool);
+    callback term-mouse(int, int, length, length, bool, bool, bool);
+    callback term-wheel(int, length, length, bool);
+    callback console-key(string, bool);
+    callback console-pointer(float, float, float, float, int);
+    callback reconnect();
+    in property <WebInfo> web;
+    callback web-act(string);
+    public function take-focus() { fs.focus(); }
+    background: #0c0c0c;
+    clip: true;
+    init => { if (self.active && !self.blocked) { fs.focus(); } }
+    changed active => { if (self.active && !self.blocked) { fs.focus(); } }
+    changed focus-tick => { if (self.active && !self.blocked) { fs.focus(); } }
+    property <length> body-h: root.kind == "pve" ? root.height - 34px : root.height;
+    if root.kind != "ssh" && root.kind != "pve": Text {
+        text: root.kind == "rdp" ? "Session Bureau à distance" : root.kind == "web" ? "Page web" : root.kind == "" ? "Panneau vide : choisissez une session dans son en-tête." : "Cette vue s'affiche en onglet (Disposition > Onglets).";
+        color: #808080;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.kind == "ssh": Image {
+        x: 4px;
+        y: 4px;
+        source: root.image;
+        width: self.source.width * 1px / root.scale;
+        height: self.source.height * 1px / root.scale;
+        image-rendering: pixelated;
+    }
+    if root.kind == "pve": Image { x: 0; y: 0; source: root.image; width: root.width; height: root.body-h; image-fit: fill; }
+    fs := FocusScope {
+        focus-gained(r) => { if (r != FocusReason.window-activation) { root.focus-taken(); } }
+        key-pressed(e) => {
+            if (root.kind == "ssh") { root.term-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift); return accept; }
+            if (root.kind == "pve") { root.console-key(e.text, true); return accept; }
+            reject
+        }
+        key-released(e) => {
+            if (root.kind == "pve") { root.console-key(e.text, false); return accept; }
+            reject
+        }
+        ta := TouchArea {
+            x: 0;
+            y: 0;
+            height: root.body-h;
+            mouse-cursor: root.kind == "ssh" ? MouseCursor.text : root.kind == "pve" && root.client-cursor ? MouseCursor.none : MouseCursor.default;
+            property <int> buttons: 0;
+            moved => { if (root.kind == "pve") { root.console-pointer(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px, self.buttons); } }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) { fs.focus(); root.activated(); }
+                if (root.kind == "ssh") {
+                    root.term-mouse(
+                        e.kind == PointerEventKind.down ? 0 : e.kind == PointerEventKind.up ? 1 : e.kind == PointerEventKind.move ? 2 : 3,
+                        e.button == PointerEventButton.left ? 0 : e.button == PointerEventButton.middle ? 1 : e.button == PointerEventButton.right ? 2 : -1,
+                        self.mouse-x - 4px, self.mouse-y - 4px, e.modifiers.shift, e.modifiers.control, e.modifiers.alt);
+                }
+                if (root.kind == "pve") {
+                    if e.kind == PointerEventKind.cancel { self.buttons = 0; }
+                    if e.kind == PointerEventKind.down || e.kind == PointerEventKind.up {
+                        if e.button == PointerEventButton.left { self.buttons += e.kind == PointerEventKind.down ? 1 : -1; }
+                        if e.button == PointerEventButton.middle { self.buttons += e.kind == PointerEventKind.down ? 2 : -2; }
+                        if e.button == PointerEventButton.right { self.buttons += e.kind == PointerEventKind.down ? 4 : -4; }
+                    }
+                    root.console-pointer(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px, self.buttons);
+                }
+            }
+            scroll-event(e) => {
+                if (root.kind == "ssh") { root.term-wheel(e.delta-y > 0 ? 3 : -3, self.mouse-x - 4px, self.mouse-y - 4px, e.modifiers.shift); }
+                if (root.kind == "pve") {
+                    root.console-pointer(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px, self.buttons + (e.delta-y > 0 ? 8 : 16));
+                    root.console-pointer(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px, self.buttons);
+                }
+                accept
+            }
+        }
+    }
+    if root.kind == "web": WebBar { x: 0; y: 0; width: root.width; info: root.web; act(a) => { root.web-act(a); } }
+    if root.banner != "": Rectangle {
+        x: 0;
+        y: root.height - 34px;
+        height: 34px;
+        background: #1f2328e0;
+        HorizontalLayout {
+            alignment: center;
+            spacing: 12px;
+            padding: 3px;
+            Text { text: root.banner; color: #f0f0f0; vertical-alignment: center; overflow: elide; }
+            if root.closed: Button { text: "Reconnecter"; primary: true; clicked => { root.reconnect(); } }
+        }
+    }
+}
+
+// Session detached from the tab bar into its own window.
+export component SessionWindow inherits Window {
+    in property <string> session-title;
+    in property <string> kind;
+    in property <image> image;
+    in property <float> scale: 1;
+    in property <bool> client-cursor;
+    in property <string> banner;
+    in property <bool> closed;
+    in property <bool> full;
+    in property <WebInfo> web;
+    callback web-act(string);
+    in property <bool> native-flip;
+    // "attach", "close", "fullscreen", "cad", "main"
+    callback act(string);
+    callback area(length, length, length, length);
+    callback term-key(string, bool, bool, bool);
+    callback term-mouse(int, int, length, length, bool, bool, bool);
+    callback term-wheel(int, length, length, bool);
+    callback console-key(string, bool);
+    callback console-pointer(float, float, float, float, int);
+    callback reconnect();
+    title: root.session-title + " - Relay";
+    icon: @image-url("icon.png");
+    min-width: 320px;
+    min-height: 240px;
+    background: Theme.bg-panel;
+    FocusScope {
+        capture-key-pressed(e) => {
+            if (e.text == Key.F11) { root.act("fullscreen"); return accept; }
+            reject
+        }
+        key-pressed(e) => {
+            if (e.modifiers.control && !e.modifiers.alt && (e.text == "w" || e.text == "W" || e.text == Key.F4)) { root.act("close"); return accept; }
+            reject
+        }
+        VerticalLayout {
+            if !root.full: Rectangle {
+                height: 36px;
+                background: Theme.bg-panel;
+                HorizontalLayout {
+                    padding: 3px;
+                    padding-left: 8px;
+                    spacing: 6px;
+                    KindIcon { kind: root.kind; y: 10px; }
+                    Text { text: root.session-title; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; color: Theme.text; font-weight: 600; }
+                    Button { text: "Plein écran"; accessible-description: "F11"; clicked => { root.act("fullscreen"); } }
+                    if root.kind == "rdp" || root.kind == "pve": Button { text: "Ctrl+Alt+Suppr"; clicked => { root.act("cad"); } }
+                    Button { text: "Rattacher"; accessible-description: "Rattacher à la fenêtre principale"; primary: true; clicked => { root.act("attach"); } }
+                    Button { text: "Fermer la session"; clicked => { root.act("close"); } }
+                }
+            }
+            view := SessionView {
+                vertical-stretch: 1;
+                background: root.native-flip ? #0c0c0d : #0c0c0c;
+                active: true;
+                kind: root.kind;
+                image: root.image;
+                scale: root.scale;
+                client-cursor: root.client-cursor;
+                banner: root.banner;
+                closed: root.closed;
+                web: root.web;
+                web-act(a) => { root.web-act(a); }
+                init => { root.area(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                changed width => { root.area(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                changed height => { root.area(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                changed absolute-position => { root.area(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                term-key(a, b, c, d) => { root.term-key(a, b, c, d); }
+                term-mouse(a, b, c, d, e, f, g) => { root.term-mouse(a, b, c, d, e, f, g); }
+                term-wheel(a, b, c, d) => { root.term-wheel(a, b, c, d); }
+                console-key(a, b) => { root.console-key(a, b); }
+                console-pointer(a, b, c, d, e) => { root.console-pointer(a, b, c, d, e); }
+                reconnect => { root.reconnect(); }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Relay";
     icon: @image-url("icon.png");
@@ -436,6 +724,36 @@ export component AppWindow inherits Window {
     in-out property <string> search;
 
     in property <string> detail-kind;
+    in property <string> detail-icon;
+    in property <color> detail-tint;
+    in property <bool> detail-has-tint;
+    in property <[CfRow]> detail-cfields;
+    // Organisation: search filters, recents, entry/folder icon and colour, tags, custom fields.
+    in property <[string]> tag-filter-names: ["Toutes les étiquettes"];
+    in-out property <int> tag-filter;
+    in-out property <int> kind-filter;
+    in-out property <int> nav-mode;
+    in property <[string]> icon-names;
+    in property <[string]> color-names;
+    in property <[string]> tag-names;
+    in-out property <string> e-tags;
+    in-out property <int> e-icon;
+    in-out property <int> e-color;
+    in-out property <bool> e-prompt;
+    in-out property <[CfRow]> e-fields;
+    in-out property <int> f-icon;
+    in-out property <int> f-color;
+    callback cf-edit(int, string, string, bool);
+    // Credentials asked when opening an entry (never stored on disk).
+    in-out property <string> rt-host;
+    in-out property <bool> rt-copy;
+    in-out property <bool> rt-remember;
+    in-out property <string> p-title;
+    in-out property <string> p-username;
+    in-out property <string> p-password;
+    in-out property <string> p-domain;
+    in-out property <bool> p-rdp;
+    in-out property <bool> p-remember;
     in property <string> detail-title;
     in property <string> detail-subtitle;
     in property <[Field]> detail-fields;
@@ -469,6 +787,16 @@ export component AppWindow inherits Window {
     in property <string> adm-detail;
     in property <[AdmAction]> adm-actions;
     in-out property <string> imp-path;
+    in-out property <int> imp-format;
+    in property <string> imp-hint;
+    in-out property <string> imp-password;
+    in-out property <int> imp-sep;
+    in-out property <int> imp-header;
+    in-out property <string> imp-mapping;
+    in property <string> imp-columns;
+    in-out property <bool> imp-link;
+    in-out property <int> exp-format;
+    in-out property <bool> exp-secrets;
     in-out property <string> imp-root: "Import RDM";
     in property <[string]> imp-cred-names;
     in-out property <int> imp-ssh;
@@ -560,6 +888,15 @@ export component AppWindow inherits Window {
     in-out property <int> o-rdp-res;
     in-out property <string> o-rdp-width;
     in-out property <string> o-rdp-height;
+    in-out property <int> o-web-open;
+    // Web page settings of the entry.
+    in-out property <int> ew-open;
+    in-out property <bool> ew-auto;
+    in-out property <string> ew-user-sel;
+    in-out property <string> ew-pass-sel;
+    in-out property <bool> ew-private;
+    in-out property <bool> ew-ignore-cert;
+    in-out property <string> ew-cert;
     // Connection settings of the entry (section "Connexion").
     in-out property <int> e-section;
     in-out property <int> er-res;
@@ -637,6 +974,15 @@ export component AppWindow inherits Window {
     in-out property <string> ws-name;
 
     in property <[SessionTab]> tabs;
+    // Side-by-side view: panes and the sessions that can be chosen for them ("" first: empty pane).
+    in property <bool> tiled;
+    in property <[TileInfo]> tiles;
+    in property <[string]> tile-choices;
+    callback tile-focus(int);
+    callback tile-assign(int, int);
+    // Tab menu actions ("detach", "attach", "raise") and tab released after a drag (pointer y, bar height).
+    callback tab-menu(int, string);
+    callback tab-drag(int, float, float);
     in-out property <int> active-tab: -1;
     in property <image> term-image;
     in property <string> session-banner;
@@ -656,6 +1002,19 @@ export component AppWindow inherits Window {
     callback browse-path();
     callback submit-dialog();
     callback cancel-dialog();
+    // Keyboard-interactive question of an SSH server (MFA code), above every
+    // other dialog; the answer is never kept once sent.
+    in property <bool> kbd-open;
+    in property <string> kbd-title;
+    in property <string> kbd-host;
+    in property <string> kbd-name;
+    in property <string> kbd-instructions;
+    in property <string> kbd-prompt;
+    in property <bool> kbd-echo;
+    in property <string> kbd-step;
+    in-out property <string> kbd-answer;
+    callback kbd-ok();
+    callback kbd-cancel();
     callback cred-selected-changed(int);
     callback tab-activated(int);
     callback tab-closed(int);
@@ -667,6 +1026,9 @@ export component AppWindow inherits Window {
     callback term-mouse(int, int, length, length, bool, bool, bool);
     callback term-wheel(int, length, length, bool);
     in property <string> active-kind;
+    // Address bar of the active web tab ("back", "forward", "reload", "home", "copy", "security", "zoom-in", "zoom-out", "zoom-reset", "fill", "browser").
+    in property <WebInfo> web;
+    callback web-act(string);
     // SSH tab whose entry allows SFTP (`sftp` not false).
     in property <bool> active-sftp;
     // The VNC console draws the server's cursor shape itself.
@@ -725,12 +1087,26 @@ export component AppWindow inherits Window {
 
     callback shortcut(string);
 
+    // Keyboard: last place that had it (0 tree, 1 search field, 2 session).
+    in-out property <int> focus-zone;
+    // Incremented to give the keyboard to the session shown. An open dialog keeps
+    // it: only `focus-zone` moves, and closing the dialog applies it.
+    property <int> focus-tick;
+    public function focus-session() { root.focus-zone = 2; root.focus-tick += 1; }
+    public function focus-tree() { root.focus-zone = 0; if (root.dialog == "") { tree-keys.focus(); } }
+    public function restore-focus() {
+        if (root.focus-zone == 1) { search-box.focus(); }
+        else if (root.focus-zone == 0) { tree-keys.focus(); }
+    }
+    // A native session has the keyboard: no field keeps the focus.
+    public function park-focus() { root.focus-zone = 2; if (root.dialog == "") { keys.focus(); } }
+
     // Window shortcuts: keys not handled by the focused element bubble up here;
     // Ctrl+Tab is taken first, even from a terminal.
     keys := FocusScope {
     init => { self.focus(); }
     capture-key-pressed(e) => {
-        if (e.modifiers.control && (e.text == Key.Tab || e.text == Key.Backtab)) {
+        if (root.dialog == "" && e.modifiers.control && (e.text == Key.Tab || e.text == Key.Backtab)) {
             root.shortcut(e.modifiers.shift || e.text == Key.Backtab ? "prev-tab" : "next-tab");
             return accept;
         }
@@ -832,10 +1208,18 @@ export component AppWindow inherits Window {
                 RGroup {
                     title: "Commandes";
                     RbLarge { icon: @image-url("icons/zap.svg"); label: "Commande SSH"; tint: #e3b341; enabled: root.connected; clicked => { root.act("cmd"); } }
+                    RbColumn {
+                        RbSmall { icon: @image-url("icons/square-terminal.svg"); label: "Extraits"; tint: #3fb950; enabled: root.connected; clicked => { root.act("snippets"); } }
+                        RbSmall { icon: @image-url("icons/network.svg"); label: "Tunnels SSH"; tint: #58a6ff; enabled: root.connected; clicked => { root.act("tunnels"); } }
+                        RbSmall { icon: @image-url("icons/plug-zap.svg"); label: "Tunnels sans terminal"; tint: #58a6ff; enabled: root.has-entry && root.entry-kind == "ssh"; clicked => { root.act("tunnels-only"); } }
+                    }
                 }
                 RGroup {
                     title: "Coffre";
                     RbLarge { icon: @image-url("icons/key-round.svg"); label: "Identifiants"; tint: #d29922; enabled: root.connected; clicked => { root.act("creds"); } }
+                    RbColumn {
+                        RbSmall { icon: @image-url("icons/lock.svg"); label: "Générateur"; tint: #d29922; clicked => { PassGen.act("open"); } }
+                    }
                 }
                 RGroup {
                     title: "Importer";
@@ -846,6 +1230,14 @@ export component AppWindow inherits Window {
                     RbLarge { icon: @image-url("icons/activity.svg"); label: "Disponibilité"; tint: #3fb950; enabled: root.connected; clicked => { root.act("availability"); } }
                     RbColumn {
                         RbSmall { icon: @image-url("icons/refresh-cw.svg"); label: "Actualiser"; enabled: root.connected && !root.busy; clicked => { root.act("reload"); } }
+                        if Recycle.available: RbSmall { icon: @image-url("icons/history.svg"); label: "Historique"; tint: #58a6ff; enabled: root.has-entry || root.has-folder; clicked => { root.act("history"); } }
+                    }
+                }
+                RGroup {
+                    title: "Réseau";
+                    RbColumn {
+                        RbSmall { icon: @image-url("icons/network.svg"); label: "Outils réseau"; tint: #58a6ff; clicked => { NetTools.act("open"); } }
+                        RbSmall { icon: @image-url("icons/zap.svg"); label: "Réveiller"; tint: #3fb950; enabled: NetTools.can-wake; clicked => { NetTools.act("wake"); } }
                     }
                 }
             }
@@ -872,6 +1264,18 @@ export component AppWindow inherits Window {
                     RbLarge { icon: @image-url("icons/folder-open.svg"); label: "Fichiers (SFTP)"; tint: #e3b341; enabled: root.active-sftp; clicked => { root.act("sftp"); } }
                     RbLarge { icon: @image-url("icons/shield-check.svg"); label: "Ctrl+Alt+Suppr"; tint: #f85149; enabled: root.active-kind == "rdp" || root.active-kind == "pve"; clicked => { root.act("cad"); } }
                 }
+                RGroup {
+                    title: "Disposition";
+                    RbColumn {
+                        RbSmall { icon: @image-url("icons/square.svg"); label: "Onglets"; clicked => { root.act("layout-tabs"); } }
+                        RbSmall { icon: @image-url("icons/columns-2.svg"); label: "Côte à côte"; clicked => { root.act("layout-columns"); } }
+                        RbSmall { icon: @image-url("icons/rows-2.svg"); label: "Haut / bas"; clicked => { root.act("layout-rows"); } }
+                    }
+                    RbColumn {
+                        RbSmall { icon: @image-url("icons/layout-grid.svg"); label: "Mosaïque 4"; clicked => { root.act("layout-grid"); } }
+                        RbSmall { icon: @image-url("icons/app-window.svg"); label: "Détacher l'onglet"; enabled: root.active-tab >= 0; clicked => { root.act("detach"); } }
+                    }
+                }
             }
             if root.rtab == 2: HorizontalLayout {
                 padding-left: 6px;
@@ -893,6 +1297,7 @@ export component AppWindow inherits Window {
                 }
                 RGroup {
                     title: "Maintenance";
+                    if Recycle.available: RbLarge { icon: @image-url("icons/trash-2.svg"); label: "Corbeille"; tint: #f85149; clicked => { root.act("trash"); } }
                     RbLarge { icon: @image-url("icons/copy-x.svg"); label: "Doublons"; tint: #d29922; enabled: root.connected; clicked => { root.act("dups"); } }
                     RbLarge { icon: @image-url("icons/hard-drive.svg"); label: "Sauvegarde"; tint: #58a6ff; enabled: root.connected; clicked => { root.act("backups"); } }
                 }
@@ -955,14 +1360,29 @@ export component AppWindow inherits Window {
                         padding-top: 4px;
                         spacing: 4px;
                         search-box := LineEdit {
-                            placeholder-text: "Rechercher (nom, hôte)…";
+                            placeholder-text: "Rechercher (nom, hôte, notes, étiquettes, champs)…";
                             text <=> root.search;
                             enabled: root.connected;
+                            changed has-focus => { if (self.has-focus) { root.focus-zone = 1; } }
                             edited(t) => { root.search-edited(t); }
                         }
                     }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        ComboBox { horizontal-stretch: 1; min-width: 60px; enabled: root.connected; model: ["Arborescence", "Récents"]; current-index <=> root.nav-mode; selected => { root.act("org-filter"); } }
+                        ComboBox { horizontal-stretch: 1; min-width: 60px; enabled: root.connected; model: ["Tous", "RDP", "SSH", "VNC", "Web", "Proxmox"]; current-index <=> root.kind-filter; selected => { root.act("org-filter"); } }
+                    }
+                    // Only once a tag exists.
+                    if root.tag-filter-names.length > 1: HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        ComboBox { horizontal-stretch: 1; min-width: 60px; enabled: root.connected; model: root.tag-filter-names; current-index <=> root.tag-filter; selected => { root.act("org-filter"); } }
+                    }
                     tree-keys := FocusScope {
                         vertical-stretch: 1;
+                        focus-gained(r) => { if (r != FocusReason.window-activation) { root.focus-zone = 0; } }
                         key-pressed(event) => {
                             if (event.text == Key.UpArrow) { root.tree-key("up"); return accept; }
                             if (event.text == Key.DownArrow) { root.tree-key("down"); return accept; }
@@ -976,7 +1396,11 @@ export component AppWindow inherits Window {
                         tree-menu := ContextMenuArea {
                         Menu {
                             if root.has-entry: MenuItem { title: root.marked-count > 1 ? "Ouvrir les entrées sélectionnées (" + root.marked-count + ")" : root.entry-kind == "web" ? "Ouvrir le site" : "Ouvrir la session"; activated => { root.act("open"); } }
+                            if root.has-entry && root.entry-kind == "ssh" && root.marked-count <= 1: MenuItem { title: "Ouvrir les tunnels sans terminal"; activated => { root.act("tunnels-only"); } }
                             if root.can-test: MenuItem { title: "Tester la connexion"; activated => { root.act("test-connection"); } }
+                            if root.has-entry: MenuItem { title: "Outils réseau…"; activated => { NetTools.act("open"); } }
+                            if NetTools.can-wake: MenuItem { title: root.marked-count > 1 ? "Réveiller la sélection (Wake-on-LAN)" : "Réveiller (Wake-on-LAN)"; activated => { NetTools.act("wake"); } }
+                            if NetTools.can-wake && root.marked-count <= 1: MenuItem { title: "Réveiller puis ouvrir la session"; activated => { NetTools.act("wake-open"); } }
                             if root.has-entry: MenuItem { title: "Modifier…"; activated => { root.act("edit"); } }
                             if root.has-entry: MenuItem { title: "Dupliquer"; activated => { root.act("dup"); } }
                             if root.has-entry: MenuItem { title: root.is-favorite ? "Retirer des favoris" : "Ajouter aux favoris"; activated => { root.act("fav"); } }
@@ -992,6 +1416,7 @@ export component AppWindow inherits Window {
                             MenuItem { title: "Nouvelle entrée…"; activated => { root.act("new"); } }
                             MenuItem { title: "Nouveau dossier…"; activated => { root.act("folder"); } }
                             if root.has-folder: MenuItem { title: "Renommer…"; activated => { root.act("edit"); } }
+                            if Recycle.available && (root.has-entry || root.has-folder): MenuItem { title: "Historique des versions…"; activated => { root.act("history"); } }
                             if root.can-edit: MenuSeparator { }
                             if root.can-edit: MenuItem { title: root.marked-count > 1 ? "Supprimer la sélection (" + root.marked-count + ")" : "Supprimer"; activated => { root.act("del"); } }
                             if root.can-edit: MenuItem { title: root.marked-count > 1 ? "Déplacer la sélection vers…" : "Déplacer vers…"; activated => { root.act("move"); } }
@@ -1083,7 +1508,7 @@ export component AppWindow inherits Window {
                                             clicked => { root.row-toggled(i); }
                                         }
                                     }
-                                    KindIcon { kind: row.kind; y: 4px; }
+                                    KindIcon { kind: row.kind; icon: row.icon; tint: row.tint; has-tint: row.has-tint; y: 4px; }
                                     Text { text: row.name; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; color: Theme.text; }
                                     if row.favorite: Ico { source: @image-url("icons/star.svg"); tint: #e3b341; width: 12px; height: 12px; y: 6px; }
                                     Text { text: row.detail; vertical-alignment: center; horizontal-alignment: right; font-size: 11px; overflow: elide; max-width: 120px; color: Theme.muted; }
@@ -1160,10 +1585,23 @@ export component AppWindow inherits Window {
                                         accessible-role: tab;
                                         accessible-label: t.title;
                                         accessible-action-default => { root.active-tab = i; root.tab-activated(i); }
+                                        tab-ctx := ContextMenuArea {
+                                            Menu {
+                                                if !t.detached: MenuItem { title: "Détacher dans une nouvelle fenêtre"; activated => { root.tab-menu(i, "detach"); } }
+                                                if t.detached: MenuItem { title: "Afficher la fenêtre"; activated => { root.tab-menu(i, "raise"); } }
+                                                if t.detached: MenuItem { title: "Rattacher à la fenêtre principale"; activated => { root.tab-menu(i, "attach"); } }
+                                                MenuSeparator { }
+                                                MenuItem { title: "Fermer"; activated => { root.tab-closed(i); } }
+                                            }
+                                        }
                                         tab-ta := TouchArea {
+                                            mouse-cursor: self.pressed && (self.mouse-y < -40px || self.mouse-y > self.height + 40px) ? MouseCursor.copy : MouseCursor.default;
                                             clicked => { root.active-tab = i; root.tab-activated(i); }
                                             pointer-event(e) => {
                                                 if (e.button == PointerEventButton.middle && e.kind == PointerEventKind.up) { root.tab-closed(i); }
+                                                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) { tab-ctx.show({ x: self.mouse-x, y: self.mouse-y }); }
+                                                // Tab dragged out of the bar: detached into its own window.
+                                                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) { root.tab-drag(i, self.mouse-y / 1px, self.height / 1px); }
                                             }
                                         }
                                         HorizontalLayout {
@@ -1175,6 +1613,7 @@ export component AppWindow inherits Window {
                                                 width: 7px;
                                                 StatusDot { status: t.state == "connected" ? 1 : t.state == "closed" ? 2 : 0; width: 7px; height: 7px; y: 13px; }
                                             }
+                                            if t.detached: Ico { source: @image-url("icons/app-window.svg"); width: 13px; height: 13px; y: 10px; tint: Theme.accent; }
                                             tab-lbl := Text { text: t.title; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; color: Theme.text; }
                                             Rectangle {
                                                 width: 22px;
@@ -1261,13 +1700,20 @@ export component AppWindow inherits Window {
                 changed width => { root.session-area(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
                 changed height => { root.session-area(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
                 changed absolute-position => { root.session-area(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
-                if root.active-kind == "rdp": Text {
+                if !root.tiled && root.active-kind == "rdp": Text {
                     text: "Session Bureau à distance";
                     color: #808080;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
-                if root.active-kind == "replay": VerticalLayout {
+                if !root.tiled && root.active-kind == "web": Text {
+                    text: "Page web";
+                    color: #808080;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if !root.tiled && root.active-kind == "web": WebBar { x: 0; y: 0; width: parent.width; info: root.web; act(a) => { root.web-act(a); } }
+                if !root.tiled && root.active-kind == "replay": VerticalLayout {
                     height: root.session-banner != "" ? parent.height - 34px : parent.height;
                     y: 0;
                     Image {
@@ -1306,7 +1752,7 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                if root.active-kind == "files": FilesView {
+                if !root.tiled && root.active-kind == "files": FilesView {
                     height: root.session-banner != "" ? parent.height - 34px : parent.height;
                     y: 0;
                     path <=> root.fb-path;
@@ -1324,8 +1770,11 @@ export component AppWindow inherits Window {
                     sort-by(k) => { root.fb-sort-by(k); }
                     cancel-xfer(i) => { root.fb-cancel(i); }
                 }
-                if root.active-kind == "ssh": term-fs := FocusScope {
-                    init => { self.focus(); root.term-size(self.width, self.height); }
+                if !root.tiled && root.active-kind == "ssh": term-fs := FocusScope {
+                    init => { if (root.dialog == "") { self.focus(); } root.term-size(self.width, self.height); }
+                    property <int> tick: root.focus-tick;
+                    changed tick => { if (root.dialog == "") { self.focus(); } }
+                    focus-gained(r) => { if (r != FocusReason.window-activation) { root.focus-zone = 2; } }
                     changed width => { root.term-size(self.width, self.height); }
                     changed height => { root.term-size(self.width, self.height); }
                     // Copy / paste keys (Ctrl+C with a selection, Ctrl+V, Shift+Insert…) are handled by term-key.
@@ -1356,8 +1805,11 @@ export component AppWindow inherits Window {
                         image-rendering: pixelated;
                     }
                 }
-                if root.active-kind == "pve": console-focus := FocusScope {
-                    init => { self.focus(); }
+                if !root.tiled && root.active-kind == "pve": console-focus := FocusScope {
+                    init => { if (root.dialog == "") { self.focus(); } }
+                    property <int> tick: root.focus-tick;
+                    changed tick => { if (root.dialog == "") { self.focus(); } }
+                    focus-gained(r) => { if (r != FocusReason.window-activation) { root.focus-zone = 2; } }
                     key-pressed(e) => { root.console-key(e.text,true); accept }
                     key-released(e) => { root.console-key(e.text,false); accept }
                     Image { source: root.term-image; width: parent.width; height: parent.height - 34px; image-fit: fill; }
@@ -1384,7 +1836,115 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                if root.session-banner != "": Rectangle {
+                if root.active-kind == "detached": VerticalLayout {
+                    alignment: center;
+                    spacing: 12px;
+                    Text { text: "Cette session est affichée dans une fenêtre séparée."; color: #b0b0b0; horizontal-alignment: center; }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        Button { text: "Afficher la fenêtre"; clicked => { root.tab-menu(root.active-tab, "raise"); } }
+                        Button { text: "Rattacher à la fenêtre principale"; primary: true; clicked => { root.tab-menu(root.active-tab, "attach"); } }
+                    }
+                }
+                if root.tiled && root.active-kind != "detached": Rectangle {
+                    for t[i] in root.tiles: Rectangle {
+                        x: t.x;
+                        y: t.y;
+                        width: t.w;
+                        height: t.h;
+                        background: Theme.bg-panel;
+                        border-width: 2px;
+                        border-color: t.focused ? Theme.accent : Theme.border;
+                        accessible-role: groupbox;
+                        accessible-label: "Panneau " + (i + 1) + " : " + t.title;
+                        Rectangle {
+                            x: 2px;
+                            y: 2px;
+                            width: parent.width - 4px;
+                            height: 32px;
+                            background: t.focused ? Theme.bg : Theme.bg-panel;
+                            TouchArea { clicked => { root.tile-focus(i); } }
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 4px;
+                                spacing: 6px;
+                                if t.kind != "": KindIcon { kind: t.kind; y: 8px; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 3px;
+                                    background: pick-ta.has-hover ? Theme.bg-hover : transparent;
+                                    accessible-role: combobox;
+                                    accessible-label: "Session du panneau " + (i + 1);
+                                    accessible-value: t.title;
+                                    accessible-action-default => { pick.show(); }
+                                    pick-ta := TouchArea { clicked => { root.tile-focus(i); pick.show(); } }
+                                    HorizontalLayout {
+                                        padding-left: 4px;
+                                        spacing: 4px;
+                                        Text { text: t.kind == "" ? "(panneau vide)" : t.title; vertical-alignment: center; overflow: elide; color: Theme.text; font-weight: t.focused ? 600 : 400; }
+                                        Ico { source: @image-url("icons/chevron-down.svg"); width: 13px; height: 13px; y: 10px; tint: Theme.muted; }
+                                    }
+                                    pick := PopupWindow {
+                                        y: parent.height;
+                                        width: max(220px, parent.width);
+                                        Rectangle {
+                                            background: Theme.bg-panel;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            VerticalLayout {
+                                                padding: 3px;
+                                                for c[k] in root.tile-choices: Rectangle {
+                                                    height: 26px;
+                                                    background: c-ta.has-hover ? Theme.bg-hover : k == t.idx + 1 ? Theme.bg : transparent;
+                                                    c-ta := TouchArea { clicked => { root.tile-assign(i, k - 1); } }
+                                                    Text { x: 8px; text: k == 0 ? "(panneau vide)" : c; vertical-alignment: center; color: Theme.text; overflow: elide; width: parent.width - 16px; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if t.idx >= 0: Rectangle {
+                                    width: 26px;
+                                    border-radius: 3px;
+                                    background: det-ta.has-hover ? Theme.bg-hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: "Détacher dans une nouvelle fenêtre";
+                                    accessible-action-default => { root.tab-menu(t.idx, "detach"); }
+                                    Ico { source: @image-url("icons/app-window.svg"); width: 15px; height: 15px; tint: Theme.muted; }
+                                    det-ta := TouchArea { clicked => { root.tab-menu(t.idx, "detach"); } }
+                                }
+                            }
+                        }
+                        SessionView {
+                            x: 2px;
+                            y: 34px;
+                            width: parent.width - 4px;
+                            height: parent.height - 36px;
+                            background: root.native-flip ? #0c0c0d : #0c0c0c;
+                            kind: t.kind;
+                            image: t.image;
+                            scale: root.scale;
+                            client-cursor: t.cursor;
+                            banner: t.banner;
+                            closed: t.closed;
+                            web: t.web;
+                            web-act(a) => { root.tile-focus(i); root.web-act(a); }
+                            active: t.focused;
+                            focus-tick: root.focus-tick;
+                            blocked: root.dialog != "";
+                            focus-taken => { root.focus-zone = 2; }
+                            activated => { root.tile-focus(i); }
+                            term-key(a, b, c, d) => { root.term-key(a, b, c, d); }
+                            term-mouse(a, b, c, d, e, f, g) => { root.term-mouse(a, b, c, d, e, f, g); }
+                            term-wheel(a, b, c, d) => { root.term-wheel(a, b, c, d); }
+                            console-key(a, b) => { root.console-key(a, b); }
+                            console-pointer(a, b, c, d, e) => { root.console-pointer(a, b, c, d, e); }
+                            reconnect => { root.tile-focus(i); root.reconnect-tab(); }
+                        }
+                    }
+                }
+                if !root.tiled && root.session-banner != "": Rectangle {
                     x: 0;
                     y: parent.height - 34px;
                     height: 34px;
@@ -1427,7 +1987,7 @@ export component AppWindow inherits Window {
                         spacing: 14px;
                         HorizontalLayout {
                             spacing: 14px;
-                            KindIcon { kind: root.detail-kind; width: 36px; height: 36px; }
+                            KindIcon { kind: root.detail-kind; icon: root.detail-icon; tint: root.detail-tint; has-tint: root.detail-has-tint; width: 36px; height: 36px; }
                             VerticalLayout {
                                 alignment: center;
                                 Text { text: root.detail-title; font-size: 22px; font-weight: 600; overflow: elide; color: Theme.text; }
@@ -1442,7 +2002,7 @@ export component AppWindow inherits Window {
                             if root.can-edit: Button { text: "Modifier"; clicked => { root.act("edit"); } }
                             if root.has-folder: Button { text: "Identifiants du dossier"; clicked => { root.act("folder-creds"); } }
                             if root.has-folder: Button { text: "Disponibilité"; clicked => { root.act("availability"); } }
-                            if root.can-open-external: Button { text: "Ouvrir dans mstsc"; clicked => { root.open-external(); } }
+                            if root.can-open-external: Button { text: root.entry-kind == "web" ? "Ouvrir dans le navigateur" : "Ouvrir dans mstsc"; clicked => { root.open-external(); } }
 
                         }
                         Rectangle {
@@ -1457,6 +2017,14 @@ export component AppWindow inherits Window {
                                     spacing: 12px;
                                     Text { text: f.label; width: 170px; color: Theme.muted; }
                                     Text { text: f.value; overflow: elide; horizontal-stretch: 1; color: Theme.text; }
+                                }
+                                for c[i] in root.detail-cfields: cf-row := HorizontalLayout {
+                                    property <bool> shown;
+                                    spacing: 12px;
+                                    Text { text: c.name; width: 170px; color: Theme.muted; overflow: elide; }
+                                    Text { text: c.hidden && !cf-row.shown ? "••••••••" : c.value; overflow: elide; horizontal-stretch: 1; color: Theme.text; }
+                                    if c.hidden: RbSmall { icon: cf-row.shown ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg"); label: cf-row.shown ? "Masquer" : "Afficher"; clicked => { cf-row.shown = !cf-row.shown; } }
+                                    RbSmall { icon: @image-url("icons/copy.svg"); label: "Copier"; clicked => { root.act("org-copy:" + i); } }
                                 }
                             }
                         }
@@ -1563,6 +2131,7 @@ export component AppWindow inherits Window {
                 }
             }
             }
+            if Side.page > 0: SidePanel { width: 330px; ssh-active: root.active-tab >= 0 && root.active-kind == "ssh"; }
         }
 
         // Status bar (.statusbar)
@@ -1589,6 +2158,7 @@ export component AppWindow inherits Window {
     }
 
     if root.dialog == "notes": Dialog {
+        escape: false;
         title: "Notes de l'entrée";
         error: root.dialog-error;
         busy: root.busy;
@@ -1664,6 +2234,30 @@ export component AppWindow inherits Window {
             }
             TextEdit { text: root.cmd-output; read-only: true; height: 300px; horizontal-stretch: 1; font-size: 12px; wrap: word-wrap; }
         }
+    }
+
+    if root.dialog == "snippet": Dialog {
+        autofocus: false;
+        escape: false;
+        title: Snip.f-title;
+        error: root.dialog-error;
+        busy: root.busy;
+        ok-text: "Enregistrer";
+        card-width: 680px;
+        ok => { root.submit-dialog(); }
+        cancel => { root.cancel-dialog(); }
+        SnippetForm { accepted => { root.submit-dialog(); } }
+    }
+
+    if root.dialog == "snippet-ask": Dialog {
+        autofocus: false;
+        title: Snip.ask-title;
+        error: root.dialog-error;
+        ok-text: "Continuer";
+        card-width: 440px;
+        ok => { root.submit-dialog(); }
+        cancel => { root.cancel-dialog(); }
+        SnippetAsk { accepted => { root.submit-dialog(); } }
     }
 
     if root.dialog == "backup": Dialog {
@@ -1752,18 +2346,66 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.dialog == "trash": Dialog {
+        title: "Corbeille";
+        error: root.dialog-error;
+        busy: root.busy;
+        show-ok: false;
+        cancel-text: "Fermer";
+        card-width: 1000px;
+        cancel => { root.cancel-dialog(); }
+        TrashView { busy: root.busy; text: Theme.text; muted: Theme.muted; border: Theme.border; selection: Theme.selection; hover: Theme.bg-hover; }
+    }
+
+    if root.dialog == "history": Dialog {
+        title: root.adm-title;
+        error: root.dialog-error;
+        busy: root.busy;
+        show-ok: false;
+        cancel-text: "Fermer";
+        card-width: 920px;
+        cancel => { root.cancel-dialog(); }
+        HistoryView { busy: root.busy; text: Theme.text; muted: Theme.muted; border: Theme.border; selection: Theme.selection; hover: Theme.bg-hover; }
+    }
+
     if root.dialog == "import": Dialog {
-        title: "Importer depuis Remote Desktop Manager";
+        title: "Importer / exporter";
         error: root.dialog-error;
         busy: root.busy;
         ok-text: "Importer";
         card-width: 900px;
         ok => { root.act("imp-apply"); }
         cancel => { root.cancel-dialog(); }
-        Text { text: "Exportez depuis RDM (Fichier → Exporter → Exporter tout au format .rdm), puis choisissez le fichier. Les mots de passe chiffrés par RDM ne sont pas relisibles et devront être ressaisis."; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 8px;
-            LineEdit { text <=> root.imp-path; placeholder-text: "Fichier .rdm"; horizontal-stretch: 1; }
+            Text { text: "Format"; vertical-alignment: center; color: Theme.text; font-size: 12px; }
+            ComboBox {
+                model: ["Remote Desktop Manager (.rdm)", "mRemoteNG (confCons.xml)", "Sessions PuTTY (.reg)", "CSV générique", "KeePass 2 (XML non chiffré)", "Bitwarden / Vaultwarden (JSON non chiffré)"];
+                current-index <=> root.imp-format;
+                horizontal-stretch: 1;
+                selected => { root.act("imp-format"); }
+            }
+        }
+        Text { text: root.imp-hint; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+        if root.imp-format == 1: HorizontalLayout {
+            spacing: 8px;
+            Text { text: "Mot de passe maître (si le fichier est protégé)"; vertical-alignment: center; color: Theme.text; font-size: 12px; }
+            LineEdit { text <=> root.imp-password; input-type: password; horizontal-stretch: 1; }
+        }
+        if root.imp-format == 3: VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                FormRow { label: "Séparateur"; ComboBox { model: ["Détection", "; (point-virgule)", ", (virgule)", "Tabulation", "| (barre)"]; current-index <=> root.imp-sep; selected => { root.act("imp-preview"); } } }
+                FormRow { label: "Première ligne"; ComboBox { model: ["Détection", "En-tête", "Données"]; current-index <=> root.imp-header; selected => { root.act("imp-preview"); } } }
+            }
+            if root.imp-columns != "": Text { text: root.imp-columns; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+            FormRow { label: "Correspondance des colonnes (dans l'ordre, séparées par des virgules : name, kind, host, port, username, password, domain, folder, notes, url ; vide = ignorée)"; LineEdit { text <=> root.imp-mapping; accepted => { root.act("imp-preview"); } } }
+        }
+        if root.imp-format >= 4: CheckBox { text: "Créer aussi les entrées de connexion liées (ssh://, rdp://, vnc://, mstsc /v:, hôte:port connu)"; checked <=> root.imp-link; toggled => { root.act("imp-preview"); } }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { text <=> root.imp-path; placeholder-text: "Fichier à importer (jamais conservé)"; horizontal-stretch: 1; }
             Button { text: "Parcourir…"; clicked => { root.act("imp-browse"); } }
             Button { text: "Analyser"; enabled: root.imp-path != "" && !root.busy; clicked => { root.act("imp-preview"); } }
         }
@@ -1792,9 +2434,21 @@ export component AppWindow inherits Window {
                 }
             }
         }
+        Rectangle { height: 1px; background: Theme.border; }
+        Text { text: "Exporter l'inventaire (dossiers, entrées, réglages, identifiants) — sans secrets par défaut. Pour une copie complète et chiffrée, utilisez la sauvegarde."; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            ComboBox { model: ["CSV", "JSON"]; current-index <=> root.exp-format; width: 100px; }
+            CheckBox { text: "Inclure les mots de passe (EN CLAIR)"; checked <=> root.exp-secrets; }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Exporter…"; enabled: !root.busy; clicked => { root.act("exp-run"); } }
+            Button { text: "Sauvegarde chiffrée…"; clicked => { root.act("backups"); } }
+        }
+        if root.exp-secrets: Text { text: "⚠ Les mots de passe, clés privées et secrets TOTP seront écrits EN CLAIR dans le fichier : supprimez-le dès qu'il n'est plus utile."; color: #f85149; font-size: 12px; wrap: word-wrap; }
     }
 
     if root.dialog == "quick": Dialog {
+        autofocus: false;
         title: "Connexion rapide";
         error: root.dialog-error;
         busy: root.busy;
@@ -1805,8 +2459,8 @@ export component AppWindow inherits Window {
         HorizontalLayout {
             spacing: 10px;
             FormRow { label: "Protocole"; horizontal-stretch: 1; ComboBox { model: ["RDP", "SSH", "Web"]; current-index <=> root.q-kind; } }
-            FormRow { label: "Hôte ou URL"; horizontal-stretch: 3; LineEdit { text <=> root.q-host; placeholder-text: "serveur.lan, 10.0.0.5 ou https://…"; } }
-            FormRow { label: "Port"; horizontal-stretch: 1; LineEdit { text <=> root.q-port; placeholder-text: "défaut"; } }
+            FormRow { label: "Hôte ou URL"; horizontal-stretch: 3; LineEdit { text <=> root.q-host; placeholder-text: "serveur.lan, 10.0.0.5 ou https://…"; init => { self.focus(); } accepted => { root.submit-dialog(); } } }
+            FormRow { label: "Port"; horizontal-stretch: 1; LineEdit { min-width: 64px; text <=> root.q-port; placeholder-text: "défaut"; } }
         }
         FormRow { label: "Identifiant du coffre"; ComboBox { model: root.credential-names; current-index <=> root.q-cred; } }
         if root.q-cred == 0: HorizontalLayout {
@@ -1830,6 +2484,7 @@ export component AppWindow inherits Window {
             Button { text: "Modifier"; enabled: root.cred-selected >= 0; clicked => { root.act("cred-edit"); } }
             Button { text: "Copier le mot de passe"; enabled: root.cred-selected >= 0; clicked => { root.act("cred-copy"); } }
             Button { text: "Code TOTP"; enabled: root.cred-selected >= 0; clicked => { root.act("cred-totp"); } }
+            Button { text: "Historique"; enabled: root.cred-selected >= 0; clicked => { CredHistory.act("open"); } }
             Button { text: "Supprimer"; enabled: root.cred-selected >= 0; clicked => { root.act("cred-del"); } }
         }
         Rectangle {
@@ -2062,6 +2717,7 @@ export component AppWindow inherits Window {
     }
 
     if root.dialog == "unlock": Dialog {
+        autofocus: false;
         title: "Déverrouiller « " + root.unlock-name + " »";
         error: root.dialog-error;
         busy: root.busy;
@@ -2074,6 +2730,7 @@ export component AppWindow inherits Window {
             pw := LineEdit {
                 text <=> root.unlock-password;
                 input-type: password;
+                init => { self.focus(); }
                 accepted => { root.submit-dialog(); }
             }
         }
@@ -2147,8 +2804,10 @@ export component AppWindow inherits Window {
             if root.o-rdp-res == 1: FormRow { label: "Largeur"; horizontal-stretch: 1; LineEdit { min-width: 64px; text <=> root.o-rdp-width; input-type: number; placeholder-text: "1920"; } }
             if root.o-rdp-res == 1: FormRow { label: "Hauteur"; horizontal-stretch: 1; LineEdit { min-width: 64px; text <=> root.o-rdp-height; input-type: number; placeholder-text: "1080"; } }
         }
+        FormRow { label: "Pages web (par défaut)"; ComboBox { model: ["Dans un onglet de Relay (WebView2)", "Dans le navigateur"]; current-index <=> root.o-web-open; } }
     }
     if root.dialog == "entry": Dialog {
+        autofocus: false;
         title: root.e-title;
         error: root.dialog-error;
         busy: root.busy;
@@ -2156,11 +2815,39 @@ export component AppWindow inherits Window {
         card-width: 640px;
         ok => { root.submit-dialog(); }
         cancel => { root.cancel-dialog(); }
-        if root.e-kind <= 2: HorizontalLayout {
+        HorizontalLayout {
             spacing: 6px;
             alignment: start;
             Button { text: "Général"; primary: root.e-section == 0; clicked => { root.e-section = 0; } }
-            Button { text: root.e-kind == 0 ? "Connexion RDP" : root.e-kind == 1 ? "Terminal SSH" : "Paramètres VNC"; primary: root.e-section == 1; clicked => { root.e-section = 1; } }
+            if root.e-kind <= 3: Button { text: root.e-kind == 0 ? "Connexion RDP" : root.e-kind == 1 ? "Terminal SSH" : root.e-kind == 2 ? "Paramètres VNC" : "Page web"; primary: root.e-section == 1; clicked => { root.e-section = 1; } }
+            if root.e-kind == 1: Button { text: "Tunnels"; primary: root.e-section == 3; clicked => { root.e-section = 3; } }
+            Button { text: "Organisation"; primary: root.e-section == 2; clicked => { root.e-section = 2; } }
+            Button { text: "Réseau"; primary: root.e-section == 4; clicked => { root.e-section = 4; } }
+        }
+        if root.e-section == 3 && root.e-kind == 1: TunnelForm { }
+        if root.e-section == 4: WakeSettings { }
+        if root.e-section == 2: VerticalLayout {
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                FormRow { label: "Étiquettes (séparées par des virgules)"; horizontal-stretch: 3; LineEdit { text <=> root.e-tags; placeholder-text: "prod, linux…"; } }
+                FormRow { label: "Étiquettes existantes"; horizontal-stretch: 2; ComboBox { model: root.tag-names; selected(t) => { if (self.current-index > 0) { root.e-tags = root.e-tags == "" ? t : root.e-tags + ", " + t; } self.current-index = 0; } } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FormRow { label: "Icône"; horizontal-stretch: 1; ComboBox { model: root.icon-names; current-index <=> root.e-icon; } }
+                FormRow { label: "Couleur"; horizontal-stretch: 1; ComboBox { model: root.color-names; current-index <=> root.e-color; } }
+            }
+            Text { text: "Champs personnalisés"; color: Theme.muted; font-size: 12px; }
+            for f[i] in root.e-fields: HorizontalLayout {
+                spacing: 6px;
+                LineEdit { horizontal-stretch: 1; text: f.name; placeholder-text: "Nom"; edited(t) => { root.cf-edit(i, t, f.value, f.hidden); } }
+                LineEdit { horizontal-stretch: 2; text: f.value; placeholder-text: "Valeur"; input-type: f.hidden ? InputType.password : InputType.text; edited(t) => { root.cf-edit(i, f.name, t, f.hidden); } }
+                CheckBox { text: "Masqué"; checked: f.hidden; toggled => { root.cf-edit(i, f.name, f.value, self.checked); } }
+                Button { text: "Supprimer"; clicked => { root.act("org-cf-del:" + i); } }
+            }
+            HorizontalLayout { alignment: start; Button { text: "Ajouter un champ"; clicked => { root.act("org-cf-add"); } } }
+            Text { text: "Un champ masqué s'affiche en points dans la fiche mais n'est pas un secret chiffré : il est stocké en clair avec l'entrée et exclu de la recherche. Utilisez le coffre pour les mots de passe."; wrap: word-wrap; color: Theme.muted; font-size: 11px; }
         }
         if root.e-section == 1 && root.e-kind == 0: VerticalLayout {
             spacing: 10px;
@@ -2245,11 +2932,29 @@ export component AppWindow inherits Window {
             CheckBox { text: "Lecture seule (observer sans contrôler)"; checked <=> root.ev-read-only; }
             CheckBox { text: "Curseur dessiné par le serveur"; checked <=> root.ev-remote-cursor; }
         }
-        if root.e-section == 0 || root.e-kind > 2: VerticalLayout {
+        if root.e-section == 1 && root.e-kind == 3: VerticalLayout {
+            spacing: 10px;
+            FormRow { label: "Ouvrir la page"; ComboBox { model: ["Selon les Options", "Dans un onglet", "Dans le navigateur"]; current-index <=> root.ew-open; } }
+            CheckBox { text: "Remplir automatiquement l'identifiant (seulement à l'adresse de l'entrée)"; checked <=> root.ew-auto; }
+            HorizontalLayout {
+                spacing: 10px;
+                FormRow { label: "Champ utilisateur (sélecteur CSS)"; horizontal-stretch: 1; LineEdit { text <=> root.ew-user-sel; placeholder-text: "détection automatique"; } }
+                FormRow { label: "Champ mot de passe (sélecteur CSS)"; horizontal-stretch: 1; LineEdit { text <=> root.ew-pass-sel; placeholder-text: "détection automatique"; } }
+            }
+            CheckBox { text: "Session privée (rien n'est conservé après fermeture des onglets)"; checked <=> root.ew-private; }
+            CheckBox { text: "Accepter le certificat non vérifié du site (auto-signé)"; checked <=> root.ew-ignore-cert; }
+            if root.ew-ignore-cert && root.ew-cert != "": HorizontalLayout {
+                spacing: 6px;
+                Text { text: "Certificat accepté (SHA-256) : " + root.ew-cert; color: Theme.muted; font-size: 11px; wrap: char-wrap; horizontal-stretch: 1; }
+                VerticalLayout { alignment: center; Button { text: "Oublier"; clicked => { root.ew-cert = ""; } } }
+            }
+            if root.ew-ignore-cert && root.ew-cert == "": Text { text: "Le certificat présenté à la prochaine ouverture sera accepté et mémorisé ; s'il change ensuite, la question sera posée."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+        }
+        if root.e-section == 0 || (root.e-kind > 3 && root.e-section == 1): VerticalLayout {
             spacing: 12px;
             HorizontalLayout {
                 spacing: 10px;
-                FormRow { label: "Nom"; horizontal-stretch: 2; LineEdit { text <=> root.e-name; } }
+                FormRow { label: "Nom"; horizontal-stretch: 2; LineEdit { text <=> root.e-name; init => { self.focus(); } accepted => { root.submit-dialog(); } } }
                 FormRow { label: "Protocole"; horizontal-stretch: 1; ComboBox { model: root.kind-names; current-index <=> root.e-kind; } }
             }
             if root.e-kind != 3: HorizontalLayout {
@@ -2263,12 +2968,14 @@ export component AppWindow inherits Window {
                 FormRow { label: "Utilisateur (si pas d'identifiant)"; horizontal-stretch: 1; LineEdit { text <=> root.e-username; } }
                 FormRow { label: "Identifiant du coffre"; horizontal-stretch: 1; ComboBox { model: root.credential-names; current-index <=> root.e-cred; } }
             }
+            if root.e-kind <= 2: CheckBox { text: "Demander l'utilisateur et le mot de passe à l'ouverture"; checked <=> root.e-prompt; }
             FormRow { label: "Dossier"; ComboBox { model: root.folder-names; current-index <=> root.e-folder; } }
             FormRow { label: "Notes"; TextEdit { text <=> root.e-notes; height: 90px; wrap: word-wrap; } }
         }
     }
 
     if root.dialog == "folder": Dialog {
+        autofocus: false;
         title: root.f-title;
         error: root.dialog-error;
         busy: root.busy;
@@ -2276,11 +2983,44 @@ export component AppWindow inherits Window {
         card-width: 440px;
         ok => { root.submit-dialog(); }
         cancel => { root.cancel-dialog(); }
-        FormRow { label: "Nom"; LineEdit { text <=> root.f-name; accepted => { root.submit-dialog(); } } }
+        FormRow { label: "Nom"; LineEdit { text <=> root.f-name; init => { self.focus(); } accepted => { root.submit-dialog(); } } }
         FormRow { label: "Dossier parent"; ComboBox { model: root.folder-names; current-index <=> root.f-parent; } }
+        HorizontalLayout {
+            spacing: 10px;
+            FormRow { label: "Icône"; horizontal-stretch: 1; ComboBox { model: root.icon-names; current-index <=> root.f-icon; } }
+            FormRow { label: "Couleur"; horizontal-stretch: 1; ComboBox { model: root.color-names; current-index <=> root.f-color; } }
+        }
+    }
+
+    if root.dialog == "rdp-typed": Dialog {
+        title: "Mot de passe à saisir à la main";
+        ok-text: "Continuer";
+        card-width: 500px;
+        ok => { root.submit-dialog(); }
+        cancel => { root.cancel-dialog(); }
+        Text { text: "« " + root.rt-host + " » refuse les mots de passe enregistrés. C'est une règle de ce serveur (stratégie Windows « Toujours demander le mot de passe lors de la connexion ») : vos identifiants ne sont pas en cause."; wrap: word-wrap; color: Theme.text; }
+        Text { text: "Windows va vous demander le mot de passe dans une petite fenêtre."; wrap: word-wrap; color: Theme.text; }
+        CheckBox { text: "Copier le mot de passe enregistré, pour le coller avec Ctrl+V"; checked <=> root.rt-copy; }
+        CheckBox { text: "Retenir ce choix pour ce serveur"; checked <=> root.rt-remember; }
+    }
+
+    if root.dialog == "cred-prompt": Dialog {
+        title: root.p-title;
+        error: root.dialog-error;
+        busy: root.busy;
+        ok-text: "Se connecter";
+        autofocus: false;
+        card-width: 420px;
+        ok => { root.submit-dialog(); }
+        cancel => { root.cancel-dialog(); }
+        FormRow { label: "Utilisateur"; LineEdit { text <=> root.p-username; init => { if (self.text == "") { self.focus(); } } accepted => { root.submit-dialog(); } } }
+        FormRow { label: "Mot de passe"; LineEdit { text <=> root.p-password; input-type: password; init => { if (root.p-username != "") { self.focus(); } } accepted => { root.submit-dialog(); } } }
+        if root.p-rdp: FormRow { label: "Domaine"; LineEdit { text <=> root.p-domain; placeholder-text: "facultatif"; } }
+        CheckBox { text: "Mémoriser pour cette session de l'application"; checked <=> root.p-remember; }
     }
 
     if root.dialog == "credential": Dialog {
+        autofocus: false;
         title: root.c-title;
         error: root.dialog-error;
         busy: root.busy;
@@ -2296,13 +3036,13 @@ export component AppWindow inherits Window {
         }
         if root.c-section == 0: VerticalLayout {
             spacing: 12px;
-            FormRow { label: "Nom"; LineEdit { text <=> root.c-name; placeholder-text: "Admin domaine"; } }
+            FormRow { label: "Nom"; LineEdit { text <=> root.c-name; placeholder-text: "Admin domaine"; init => { self.focus(); } accepted => { root.submit-dialog(); } } }
             HorizontalLayout {
                 spacing: 10px;
                 FormRow { label: "Utilisateur"; horizontal-stretch: 1; LineEdit { text <=> root.c-username; } }
                 FormRow { label: "Domaine"; horizontal-stretch: 1; LineEdit { text <=> root.c-domain; } }
             }
-            FormRow { label: "Mot de passe (laisser vide pour ne pas le modifier)"; LineEdit { text <=> root.c-password; input-type: password; } }
+            FormRow { label: "Mot de passe (laisser vide pour ne pas le modifier)"; HorizontalLayout { spacing: 6px; LineEdit { text <=> root.c-password; input-type: password; } Button { text: "Générer…"; clicked => { PassGen.act("credential"); } } } }
             FormRow { label: "Secret TOTP (base32 ou lien otpauth://, facultatif)"; LineEdit { text <=> root.c-totp; input-type: password; } }
             FormRow { label: "Notes"; TextEdit { text <=> root.c-notes; height: 70px; wrap: word-wrap; } }
         }
@@ -2323,6 +3063,45 @@ export component AppWindow inherits Window {
                 FormRow { label: "Phrase secrète de la clé importée (si chiffrée)"; LineEdit { text <=> root.c-passphrase; input-type: password; } }
             }
         }
+    }
+
+    if root.dialog == "cred-history": Dialog {
+        title: "Historique — " + CredHistory.name;
+        show-ok: false;
+        cancel-text: "Fermer";
+        card-width: 780px;
+        cancel => { CredHistory.act("close"); }
+        CredHistoryView { busy: root.busy; }
+    }
+
+    if root.dialog == "nettools": Dialog {
+        title: NetTools.entry-name == "" ? "Outils réseau" : "Outils réseau — " + NetTools.entry-name;
+        show-ok: false;
+        cancel-text: "Fermer";
+        card-width: 860px;
+        autofocus: false;
+        cancel => { NetTools.act("close"); }
+        NetToolsView { }
+    }
+
+    if root.dialog == "wake": Dialog {
+        title: "Réveil en cours";
+        ok-text: "Ouvrir maintenant";
+        card-width: 480px;
+        ok => { NetTools.act("open-now"); }
+        cancel => { NetTools.act("cancel-wait"); }
+        WakeWaitView { }
+    }
+
+    if root.dialog == "passgen": Dialog {
+        title: "Générateur de mots de passe";
+        show-ok: PassGen.for-credential;
+        ok-text: "Utiliser";
+        cancel-text: PassGen.for-credential ? "Annuler" : "Fermer";
+        card-width: 560px;
+        ok => { PassGen.act("use"); }
+        cancel => { PassGen.act("close"); }
+        PassGenView { }
     }
 
     if root.dialog == "update": Dialog {
@@ -2389,6 +3168,7 @@ export component AppWindow inherits Window {
         Text { text: root.confirm-text; wrap: word-wrap; }
     }
     if root.dialog == "prompt": Dialog {
+        autofocus: false;
         title: root.prompt-title;
         error: root.dialog-error;
         busy: root.busy;
@@ -2468,5 +3248,31 @@ export component AppWindow inherits Window {
                 CheckBox { text: "Active"; checked <=> root.hl-enabled; toggled => { root.hl-act("apply"); } }
             }
         }
+    }
+    // Last, so that it stays above the dialog that may be open meanwhile.
+    if root.kbd-open: Dialog {
+        title: root.kbd-title;
+        card-width: 460px;
+        ok => { root.kbd-ok(); }
+        cancel => { root.kbd-cancel(); }
+        Text { text: root.kbd-host; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+        if root.kbd-name != "": Text { text: root.kbd-name; font-weight: 600; wrap: word-wrap; }
+        if root.kbd-instructions != "": Text { text: root.kbd-instructions; wrap: word-wrap; }
+        FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { root.kbd-cancel(); return accept; }
+                return reject;
+            }
+            FormRow {
+                label: root.kbd-prompt;
+                LineEdit {
+                    text <=> root.kbd-answer;
+                    input-type: root.kbd-echo ? InputType.text : InputType.password;
+                    init => { self.focus(); }
+                    accepted => { root.kbd-ok(); }
+                }
+            }
+        }
+        if root.kbd-step != "": Text { text: root.kbd-step; color: Theme.muted; font-size: 11px; }
     }
 }

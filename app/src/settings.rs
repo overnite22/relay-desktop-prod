@@ -50,6 +50,9 @@ pub struct Settings {
     pub rdp_width: u32,
     #[serde(default)]
     pub rdp_height: u32,
+    /// Web entries: "tab" or "browser" (None = tab when WebView2 is installed).
+    #[serde(default)]
+    pub web_open: Option<String>,
     /// Terminal colour theme (`relay_desktop_core::termtheme`), empty = Campbell.
     #[serde(default)]
     pub term_theme: String,
@@ -62,6 +65,12 @@ pub struct Settings {
     /// Colouring rules; None = default set.
     #[serde(default)]
     pub term_rules: Option<Vec<relay_desktop_core::highlight::Rule>>,
+    /// RDP servers that refuse saved passwords: "prompt" or "copy" (see `rdptyped`).
+    #[serde(default)]
+    pub rdp_typed: std::collections::BTreeMap<String, String>,
+    /// Recently opened entries, per data source (most recent first).
+    #[serde(default)]
+    pub recent: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn yes() -> bool {
@@ -89,10 +98,13 @@ impl Default for Settings {
             rdp_resolution: None,
             rdp_width: 0,
             rdp_height: 0,
+            web_open: None,
             term_theme: String::new(),
             term_bold_bright: true,
             term_highlight: false,
             term_rules: None,
+            rdp_typed: Default::default(),
+            recent: Default::default(),
         }
     }
 }

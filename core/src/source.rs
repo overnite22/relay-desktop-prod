@@ -23,7 +23,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// A place where folders, entries and credentials live. Calls block and are
 /// made from worker threads, never from the UI thread.
-pub trait DataSource: Send + Sync {
+pub trait DataSource: crate::history::Recycle + Send + Sync {
     fn tree(&self) -> Result<Tree>;
     /// Creates the folder when `id` is empty, updates it otherwise.
     fn save_folder(&self, folder: &Folder) -> Result<Folder>;
@@ -35,6 +35,13 @@ pub trait DataSource: Send + Sync {
     fn save_credential(&self, id: Option<&str>, input: &CredentialInput) -> Result<Credential>;
     fn delete_credential(&self, id: &str) -> Result<()>;
     fn reveal(&self, credential_id: &str, field: SecretField) -> Result<String>;
+
+    /// Previous versions of a credential, latest first.
+    fn credential_history(&self, id: &str) -> Result<Vec<crate::CredentialVersion>>;
+    fn reveal_version(&self, id: &str, version: &str, field: SecretField) -> Result<String>;
+    /// Account and secrets of `version` become current; the current ones join the history.
+    fn restore_credential_version(&self, id: &str, version: &str) -> Result<Credential>;
+    fn purge_history(&self, id: &str) -> Result<()>;
 
     /// Default credential per protocol for a folder (inherited by its content).
     fn set_folder_credentials(&self, folder_id: &str, creds: &std::collections::BTreeMap<String, Option<String>>) -> Result<()> {
@@ -110,8 +117,12 @@ pub trait DataSource: Send + Sync {
     }
     /// Merges `others` into `keep` and deletes them.
     fn merge_entries(&self, keep: &str, others: &[String]) -> Result<Entry>;
-    /// Analyses an RDM export (.rdm XML).
-    fn import_preview(&self, _data: &[u8]) -> Result<ImportPlan> {
+    /// Inventory export (CSV or JSON), secrets only on explicit request.
+    fn export_inventory(&self, _format: &str, _secrets: bool) -> Result<Vec<u8>> {
+        Err(server_only())
+    }
+    /// Analyses an import file (format and options in `opt`).
+    fn import_preview(&self, _data: &[u8], _opt: &ImportOptions) -> Result<ImportPlan> {
         Err(server_only())
     }
     fn import_apply(&self, _data: &[u8], _opt: &ImportOptions) -> Result<ImportResult> {

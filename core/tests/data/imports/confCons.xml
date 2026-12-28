@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mrng:Connections xmlns:mrng="http://mremoteng.org" Name="Connexions" Export="false" EncryptionEngine="AES" BlockCipherMode="GCM" KdfIterations="1000" FullFileEncryption="false" Protected="HQSsAJpxf5wb3hqtdBwbORhXVIxCu+0Er4Oc3xXuHsls+rRhM+0FlHQKYMMW8l8mv/P/4jtVE1eRL2glpZqSnO8x" ConfVersion="2.6"> <!-- gitleaks:allow -->
+  <Node Name="Labo" Type="Container" Username="ops" Domain="LAB" Password="5aBQYHaSr6qyBdg2QTjKhaNhZABolVf0BusPsT44bde5VsefOUxPQdDcfSASiBKmYsJjUx8xDN7JAX7C" Id="c1"> <!-- gitleaks:allow -->
+    <Node Name="srv-lab-ad" Type="Connection" Hostname="203.0.113.50" Protocol="RDP" Port="3389" Username="administrateur" Domain="LAB" Password="CAcj+pqxv1XDosv2/QBcX6VNylfptFSexA+6Jwt2jKpIwwImEkEPElOs8sgZF3TgyYajQS8RQoUtTkvV" Descr="Contrôleur de test" Id="n1" /> <!-- gitleaks:allow -->
+    <Node Name="srv-lab-web" Type="Connection" Hostname="203.0.113.51" Protocol="SSH2" Port="2222" InheritUsername="true" InheritPassword="true" InheritDomain="false" Password="" Id="n2" />
+    <Node Name="Linux" Type="Container" Id="c2">
+      <Node Name="srv-lab-vnc" Type="Connection" Hostname="203.0.113.52" Protocol="VNC" Port="5901" Username="viewer" Id="n3" />
+      <Node Name="Portail" Type="Connection" Hostname="portail.example.com" Protocol="HTTPS" Port="8443" Id="n4" />
+      <Node Name="vieux" Type="Connection" Hostname="203.0.113.53" Protocol="Telnet" Port="23" Id="n5" />
+    </Node>
+  </Node>
+</mrng:Connections>

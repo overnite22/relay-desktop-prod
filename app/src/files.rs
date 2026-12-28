@@ -780,35 +780,30 @@ pub fn cancel(ui: &AppWindow, i: i32) {
 
 /// Explorer drag and drop (winit events): highlight while hovering a files
 /// tab, upload the dropped files to its folder.
-pub fn watch_drops(ui: &AppWindow) {
-    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
-    let weak = ui.as_weak();
+pub fn drop_handler() -> impl FnMut(&AppWindow, &slint::winit_030::winit::event::WindowEvent) {
+    use slint::winit_030::winit::event::WindowEvent;
     let dropped: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
-    ui.window().on_winit_window_event(move |_, event| {
-        let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
-        match event {
-            WindowEvent::HoveredFile(_) => ui.set_fb_drop_hover(active(&ui).is_some()),
-            WindowEvent::HoveredFileCancelled => ui.set_fb_drop_hover(false),
-            WindowEvent::DroppedFile(path) => {
-                ui.set_fb_drop_hover(false);
-                // One event per file: the batch is sent once the drop is complete.
-                let first = dropped.borrow().is_empty();
-                dropped.borrow_mut().push(path.clone());
-                if first {
-                    let (weak, dropped) = (ui.as_weak(), dropped.clone());
-                    slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
-                        let paths = std::mem::take(&mut *dropped.borrow_mut());
-                        let Some(ui) = weak.upgrade() else { return };
-                        if active(&ui).is_some() {
-                            upload(&ui, paths);
-                        } else {
-                            ui.set_status("Déposez les fichiers sur un onglet « Fichiers (SFTP) » pour les envoyer.".into());
-                        }
-                    });
-                }
+    move |ui, event| match event {
+        WindowEvent::HoveredFile(_) => ui.set_fb_drop_hover(active(ui).is_some()),
+        WindowEvent::HoveredFileCancelled => ui.set_fb_drop_hover(false),
+        WindowEvent::DroppedFile(path) => {
+            ui.set_fb_drop_hover(false);
+            // One event per file: the batch is sent once the drop is complete.
+            let first = dropped.borrow().is_empty();
+            dropped.borrow_mut().push(path.clone());
+            if first {
+                let (weak, dropped) = (ui.as_weak(), dropped.clone());
+                slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+                    let paths = std::mem::take(&mut *dropped.borrow_mut());
+                    let Some(ui) = weak.upgrade() else { return };
+                    if active(&ui).is_some() {
+                        upload(&ui, paths);
+                    } else {
+                        ui.set_status("Déposez les fichiers sur un onglet « Fichiers (SFTP) » pour les envoyer.".into());
+                    }
+                });
             }
-            _ => {}
         }
-        EventResult::Propagate
-    });
+        _ => {}
+    }
 }

@@ -1,0 +1,106 @@
+// Historique d'un identifiant (dialogue « cred-history », logique : app/src/credhistory.rs).
+import { Button, ComboBox, ListView, TextEdit } from "std-widgets.slint";
+import { Tone, Labeled, Hint } from "tones.slint";
+
+export struct CredVersionRow { when: string, author: string, account: string, changed: string }
+
+export global CredHistory {
+    in property <string> name;
+    in property <[CredVersionRow]> rows;
+    in-out property <int> selected: -1;
+    // Secrets de la version choisie.
+    in property <[string]> fields;
+    in-out property <int> field;
+    in property <string> value;
+    in property <string> info;
+    in property <string> error;
+    // Question en attente ("" : aucune).
+    in property <string> question;
+    // "open", "select", "field", "reveal", "hide", "copy", "restore", "purge", "yes", "no", "close".
+    callback act(string);
+}
+
+component Cell inherits Text {
+    vertical-alignment: center;
+    overflow: elide;
+    color: Tone.text;
+    font-size: 12px;
+}
+
+export component CredHistoryView inherits VerticalLayout {
+    in property <bool> busy;
+    spacing: 10px;
+    Hint { text: "Les 10 dernières versions sont gardées, chiffrées comme le coffre. Avec un serveur Relay, afficher ou copier un ancien secret est inscrit au journal d'activité."; }
+    Rectangle {
+        height: 210px;
+        border-width: 1px;
+        border-color: Tone.border;
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 1px;
+            HorizontalLayout {
+                height: 24px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 10px;
+                Cell { text: "Remplacée le"; width: 140px; color: Tone.muted; }
+                Cell { text: "Par"; width: 160px; color: Tone.muted; }
+                Cell { text: "Compte"; width: 180px; color: Tone.muted; }
+                Cell { text: "Changé"; horizontal-stretch: 1; color: Tone.muted; }
+            }
+            Rectangle { height: 1px; background: Tone.border; }
+            if CredHistory.rows.length == 0: Text {
+                text: root.busy ? "Chargement…" : "Aucune ancienne version : elles apparaissent au premier changement d'un secret.";
+                color: Tone.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                vertical-stretch: 1;
+            }
+            if CredHistory.rows.length > 0: ListView {
+                for v[i] in CredHistory.rows: Rectangle {
+                    height: 26px;
+                    background: i == CredHistory.selected ? Tone.selection : ta.has-hover ? Tone.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: v.when;
+                    accessible-item-selected: i == CredHistory.selected;
+                    accessible-action-default => { CredHistory.selected = i; CredHistory.act("select"); }
+                    ta := TouchArea { clicked => { CredHistory.selected = i; CredHistory.act("select"); } }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        Cell { text: v.when; width: 140px; }
+                        Cell { text: v.author; width: 160px; color: Tone.muted; }
+                        Cell { text: v.account; width: 180px; color: Tone.muted; }
+                        Cell { text: v.changed; horizontal-stretch: 1; color: Tone.muted; }
+                    }
+                }
+            }
+        }
+    }
+    if CredHistory.selected >= 0 && CredHistory.question == "": HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Labeled { label: "Secret de cette version"; ComboBox { width: 220px; model: CredHistory.fields; current-index <=> CredHistory.field; selected => { CredHistory.act("field"); } } }
+        VerticalLayout { alignment: end; Button { text: CredHistory.value == "" ? "Afficher" : "Masquer"; enabled: !root.busy; clicked => { CredHistory.act(CredHistory.value == "" ? "reveal" : "hide"); } } }
+        VerticalLayout { alignment: end; Button { text: "Copier"; enabled: !root.busy; clicked => { CredHistory.act("copy"); } } }
+        VerticalLayout { alignment: end; Button { text: "Restaurer cette version…"; enabled: !root.busy; clicked => { CredHistory.act("restore"); } } }
+    }
+    if CredHistory.value != "" && CredHistory.question == "": TextEdit { text: CredHistory.value; read-only: true; wrap: char-wrap; height: 80px; font-size: 13px; }
+    if CredHistory.question != "": VerticalLayout {
+        spacing: 8px;
+        Text { text: CredHistory.question; wrap: word-wrap; color: Tone.text; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Confirmer"; primary: true; enabled: !root.busy; clicked => { CredHistory.act("yes"); } }
+            Button { text: "Annuler"; clicked => { CredHistory.act("no"); } }
+        }
+    }
+    if CredHistory.question == "" && CredHistory.rows.length > 0: HorizontalLayout {
+        alignment: start;
+        Button { text: "Effacer l'historique…"; enabled: !root.busy; clicked => { CredHistory.act("purge"); } }
+    }
+    if CredHistory.error != "": Text { text: CredHistory.error; color: Tone.bad; wrap: word-wrap; }
+    if CredHistory.info != "": Hint { text: CredHistory.info; }
+}

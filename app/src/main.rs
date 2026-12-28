@@ -5,19 +5,31 @@
 mod admin;
 mod bulk;
 mod connopts;
+mod credhistory;
 mod features;
 mod files;
+mod focus;
+mod kbdint;
 mod multisel;
+mod nettools;
 mod notes;
+mod organize;
+mod passgen;
 mod pve;
 mod rdp;
+mod rdptyped;
 mod recorder;
 mod replay;
 mod session;
 mod settings;
+mod snippets;
 mod term;
 mod termui;
+mod tiles;
+mod trash;
+mod tunnels;
 mod update;
+mod webtab;
 
 use relay_desktop_core::conn::{RdpOptions, Resolution, SshOptions};
 use relay_desktop_core::ssh;
@@ -230,16 +242,10 @@ fn rebuild(ui: &AppWindow) {
     let (rows, sel) = with(|s| {
         let mut rows = Vec::new();
         let mut refs = Vec::new();
-        let q = s.search.trim().to_lowercase();
-        if q.is_empty() {
-            walk(s, None, 0, &mut rows, &mut refs);
-        } else {
-            let hits = s
-                .tree
-                .entries
-                .iter()
-                .filter(|e| e.name.to_lowercase().contains(&q) || e.host.to_lowercase().contains(&q));
-            for e in sorted(hits, |e| &e.name) {
+        organize::refresh_tags(ui, &s.tree);
+        let recent = s.settings.recent.get(&organize::recent_key(s)).cloned().unwrap_or_default();
+        if let Some(hits) = organize::hits(ui, &s.tree, &s.search, &recent) {
+            for e in hits {
                 rows.push(TreeRow {
                     marked: s.marked.contains(&Sel::Entry(e.id.clone())),
                     folder: false,
@@ -251,9 +257,12 @@ fn rebuild(ui: &AppWindow) {
                     detail: folder_path(&s.tree, e.folder_id.as_deref()).into(),
                     status: features::status_of(s, &e.id),
                     favorite: e.favorite,
+                    ..organize::look(&e.settings)
                 });
                 refs.push(Sel::Entry(e.id.clone()));
             }
+        } else {
+            walk(s, None, 0, &mut rows, &mut refs);
         }
         s.marked.retain(|m| refs.contains(m));
         let sel = s
@@ -288,6 +297,7 @@ fn walk(s: &State, parent: Option<&str>, depth: i32, rows: &mut Vec<TreeRow>, re
             status: 0,
             favorite: false,
             detail: if count > 0 { count.to_string().into() } else { SharedString::new() },
+            ..organize::look(&f.settings)
         });
         refs.push(Sel::Folder(f.id.clone()));
         if expanded {
@@ -306,6 +316,7 @@ fn walk(s: &State, parent: Option<&str>, depth: i32, rows: &mut Vec<TreeRow>, re
             detail: e.host.clone().into(),
             status: features::status_of(s, &e.id),
             favorite: e.favorite,
+            ..organize::look(&e.settings)
         });
         refs.push(Sel::Entry(e.id.clone()));
     }
@@ -365,6 +376,7 @@ fn update_detail(ui: &AppWindow) {
                             }
                         }),
                     ];
+                    fields.extend(organize::tag_field(e));
                     if e.source_id.is_some() {
                         fields.push(field("Origine", "Synchronisée (NetBox/Proxmox), lecture seule"));
                     }
@@ -414,11 +426,12 @@ fn update_detail(ui: &AppWindow) {
         ui.set_detail_title(title.into());
         ui.set_detail_subtitle(subtitle.into());
         ui.set_detail_fields(ModelRc::new(VecModel::from(fields)));
+        organize::set_detail(ui, &s.tree, s.current.as_ref());
         ui.set_detail_notes(notes.into());
         ui.set_can_open(can_open);
         ui.set_can_edit(can_edit);
-        let rdp_entry = matches!(&s.current, Some(Sel::Entry(id)) if s.tree.entries.iter().any(|e| &e.id == id && e.kind == Kind::Rdp));
-        ui.set_can_open_external(rdp_entry);
+        let external = matches!(&s.current, Some(Sel::Entry(id)) if s.tree.entries.iter().any(|e| &e.id == id && matches!(e.kind, Kind::Rdp | Kind::Web)));
+        ui.set_can_open_external(external);
     });
     notes::show(ui, &ui.get_detail_notes());
     features::update_flags(ui);
@@ -612,6 +625,7 @@ fn open_entry_dialog(ui: &AppWindow, entry: Option<Entry>) {
     ui.set_e_folder(fi);
     ui.set_e_notes(e.notes.clone().into());
     connopts::load(ui, &e);
+    organize::load_entry(ui, &e);
     ui.set_dialog_error("".into());
     ui.set_dialog("entry".into());
 }
@@ -632,6 +646,7 @@ fn open_folder_dialog(ui: &AppWindow, folder: Option<Folder>) {
         }
         .into(),
     );
+    organize::load_folder(ui, folder.as_ref());
     ui.set_f_name(folder.map(|f| f.name).unwrap_or_default().into());
     ui.set_f_parent(pi);
     ui.set_dialog_error("".into());
@@ -665,8 +680,16 @@ fn close_dialog(ui: &AppWindow) {
     ] {
         clear(ui, "".into());
     }
+    let closed = ui.get_dialog();
+    snippets::forget_answers(ui);
     ui.set_dialog_error("".into());
     ui.set_dialog("".into());
+    if !closed.is_empty() {
+        focus::restore(ui);
+    }
+    if closed == "rdp-typed" {
+        rdptyped::cancelled(ui);
+    }
 }
 
 fn fail(ui: &AppWindow, msg: impl ToString) {
@@ -674,7 +697,7 @@ fn fail(ui: &AppWindow, msg: impl ToString) {
 }
 
 fn submit(ui: &AppWindow) {
-    if features::submit(ui) || notes::submit(ui) || files::submit(ui) {
+    if features::submit(ui) || notes::submit(ui) || files::submit(ui) || snippets::submit(ui) {
         return;
     }
     match ui.get_dialog().as_str() {
@@ -737,6 +760,9 @@ fn submit(ui: &AppWindow) {
             if let Err(msg) = connopts::store(ui, &mut e) {
                 return fail(ui, msg);
             }
+            if let Err(msg) = organize::store_entry(ui, &mut e) {
+                return fail(ui, msg);
+            }
             bg(
                 ui,
                 "Enregistrement…",
@@ -756,6 +782,8 @@ fn submit(ui: &AppWindow) {
                 },
             );
         }
+        "cred-prompt" => organize::submit_prompt(ui),
+        "rdp-typed" => rdptyped::submit(ui),
         "folder" => {
             let Some(src) = source() else { return };
             let f = with(|s| {
@@ -766,10 +794,11 @@ fn submit(ui: &AppWindow) {
                 f.parent_id = s.folder_choices.get(ui.get_f_parent() as usize).cloned().flatten();
                 f
             });
-            let f = Folder {
+            let mut f = Folder {
                 name: ui.get_f_name().trim().into(),
                 ..f
             };
+            organize::store_folder(ui, &mut f);
             bg(
                 ui,
                 "Enregistrement…",
@@ -1017,6 +1046,17 @@ fn launch(ui: &AppWindow, id: &str, external: bool) {
     }) else {
         return;
     };
+    if nettools::wake_first(ui, &entry, external) {
+        return;
+    }
+    let Some(prompted) = organize::before_launch(ui, &entry, &tree, &creds, external) else {
+        return;
+    };
+    organize::push_recent(&entry.id);
+    if entry.kind == Kind::Web {
+        let login = webtab::Login::of(&src, &tree, &creds, &entry);
+        return webtab::launch(ui, &entry, login, external);
+    }
     let name = entry.name.clone();
     let launched = entry.clone();
     bg(
@@ -1025,6 +1065,35 @@ fn launch(ui: &AppWindow, id: &str, external: bool) {
         move || {
             if entry.kind == Kind::Pve {
                 return src.pve_console(&entry.id).map(Launch::Pve);
+            }
+            if let Some(p) = prompted {
+                // Identifiants saisis à l'ouverture : remplacent ceux du coffre.
+                let password = (!p.password.is_empty()).then(|| p.password.clone());
+                return match entry.kind {
+                    Kind::Rdp if !external => Ok(Launch::Rdp(RdpCreds {
+                        username: p.username,
+                        domain: p.domain,
+                        password,
+                    })),
+                    Kind::Ssh => Ok(Launch::Ssh(SshCreds {
+                        username: p.username,
+                        password,
+                        private_key: None,
+                        passphrase: None,
+                    })),
+                    Kind::Vnc if !external => Ok(Launch::Vnc(password)),
+                    kind => session::open(session::Target {
+                        kind,
+                        host: entry.host.clone(),
+                        port: entry.port,
+                        url: entry.url.clone(),
+                        username: p.username,
+                        domain: p.domain,
+                        password: if kind == Kind::Rdp { password } else { None },
+                    })
+                    .map(Launch::External)
+                    .map_err(Error::Invalid),
+                };
             }
             let cred_id = effective_credential(&tree, &entry);
             let cred = cred_id.as_ref().and_then(|id| creds.iter().find(|c| &c.id == id));
@@ -1136,6 +1205,7 @@ fn open_pve(ui: &AppWindow, entry: &Entry, target: pve::Target) {
     show_tabs(ui);
     ui.set_active_tab(index);
     redraw(ui);
+    focus::active_tab(ui);
 }
 
 /// Adds a session tab, or replaces the tab being reconnected; returns its index.
@@ -1156,18 +1226,28 @@ fn show_tabs(ui: &AppWindow) {
                 title: x.title.clone().into(),
                 kind: x.icon.into(),
                 state: x.state.into(),
+                detached: tiles::is_detached(x.id),
             })
             .collect()
     });
     ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
+    tiles::tabs_changed(ui);
 }
 
 fn active_session<R>(ui: &AppWindow, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
     let i = ui.get_active_tab();
-    with(|s| if i >= 0 { s.sessions.get_mut(i as usize).map(f) } else { None })
+    with(|s| {
+        let i = tiles::target(s).unwrap_or(i);
+        if i >= 0 {
+            s.sessions.get_mut(i as usize).map(f)
+        } else {
+            None
+        }
+    })
 }
 
 fn redraw(ui: &AppWindow) {
+    let _t = tiles::suspend_target();
     let frame = active_session(ui, |x| {
         (
             x.pve
@@ -1179,9 +1259,16 @@ fn redraw(ui: &AppWindow) {
             x.state == "closed",
             x.pve.as_ref().is_some_and(|c| c.frame.lock().unwrap().cursor.is_some()),
             x.entry_id.clone(),
+            x.id,
         )
     });
-    if let Some((buf, banner, kind, closed, client_cursor, entry_id)) = frame {
+    if let Some((buf, banner, kind, closed, client_cursor, entry_id, id)) = frame {
+        // A detached tab is drawn in its own window.
+        let (kind, banner) = if tiles::is_detached(id) {
+            ("detached", String::new())
+        } else {
+            (kind, banner)
+        };
         ui.set_console_client_cursor(client_cursor);
         ui.set_active_sftp(
             kind == "ssh"
@@ -1207,18 +1294,32 @@ fn redraw(ui: &AppWindow) {
         if kind == "replay" {
             replay::show(ui);
         }
+        if kind == "web" {
+            ui.set_web(webtab::info(id));
+        }
     }
+    tiles::draw(ui);
 }
 
 /// Fits the active terminal to the visible area and tells the server; the
 /// font follows the scale factor (moving the window to another monitor).
 fn fit_terminal(ui: &AppWindow) {
+    let _t = tiles::suspend_target();
     let (w, h) = with(|s| s.term_area);
     let scale = ui.window().scale_factor();
     if ui.get_scale() != scale {
         ui.set_scale(scale);
     }
-    active_session(ui, |x| {
+    if !tiles::takes_active(ui) {
+        active_session(ui, |x| fit_session(x, w, h, scale));
+    }
+    tiles::fit(ui, scale);
+    redraw(ui);
+}
+
+/// Fits the terminal of a session to `w` x `h` logical pixels.
+fn fit_session(x: &mut Session, w: f32, h: f32, scale: f32) {
+    {
         let Some(term) = &x.term else { return };
         let mut t = term.lock().unwrap();
         t.set_px((x.pt * scale).round());
@@ -1232,8 +1333,7 @@ fn fit_terminal(ui: &AppWindow) {
                 r.resize(cols, rows);
             }
         }
-    });
-    redraw(ui);
+    }
 }
 
 fn session_event(weak: slint::Weak<AppWindow>, id: u64, state: &'static str, banner: String) {
@@ -1267,6 +1367,9 @@ fn session_event(weak: slint::Weak<AppWindow>, id: u64, state: &'static str, ban
 }
 
 fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
+    if tunnels::take_only(&entry.id) {
+        return tunnels::open_only(ui, entry, c);
+    }
     let opts = SshOptions::from_settings(&entry.settings);
     let (font, pt) = with(|s| {
         let font = Some(opts.font_name.clone())
@@ -1321,6 +1424,7 @@ fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
         s.next_session += 1;
         s.next_session
     });
+    snippets::opened(id, entry, &c.username);
     let params = ssh::Params {
         host: entry.host.clone(),
         port: entry.port,
@@ -1335,6 +1439,9 @@ fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
         agent: opts.agent,
         key_file: Some(opts.key_file.trim()).filter(|f| !f.is_empty()).map(PathBuf::from),
         env: if opts.send_locale { locale_env(opts.charset) } else { Vec::new() },
+        prompter: Some(kbdint::prompter(ui, &entry.name)),
+        tunnels: tunnels::board_for(id, entry),
+        tunnels_only: false,
     };
     let (weak, t2, flag) = (ui.as_weak(), term.clone(), redraw_flag.clone());
     // "Ouvrir et enregistrer": asciicast file next to the settings.
@@ -1362,7 +1469,7 @@ fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
                 let _ = slint::invoke_from_event_loop(move || {
                     flag.store(false, Ordering::Release);
                     if let Some(ui) = weak.upgrade() {
-                        if active_session(&ui, |x| x.id) == Some(id) {
+                        if active_session(&ui, |x| x.id) == Some(id) || tiles::shown(id) {
                             redraw(&ui);
                         }
                     }
@@ -1431,6 +1538,7 @@ fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
     show_tabs(ui);
     ui.set_active_tab(index);
     fit_terminal(ui);
+    focus::active_tab(ui);
 }
 
 /// Window handle of the Slint window, parent of the RDP controls.
@@ -1467,6 +1575,7 @@ fn open_rdp(ui: &AppWindow, entry: &Entry, c: RdpCreds) {
         opts.width = if gw >= 200 { gw } else { 1920 };
         opts.height = if gh >= 200 { gh } else { 1080 };
     }
+    let typed = rdptyped::mode(&entry.host);
     let params = rdp::Params {
         host: entry.host.clone(),
         port: entry.port,
@@ -1477,7 +1586,13 @@ fn open_rdp(ui: &AppWindow, entry: &Entry, c: RdpCreds) {
         height: h,
         resolution: opts.resolution.or(global),
         opts,
+        typed: typed.is_some(),
     };
+    if typed == Some(rdptyped::Mode::Copy) {
+        if let Some(pw) = params.password.clone().filter(|p| !p.is_empty()) {
+            features::copy_secret(pw);
+        }
+    }
     let rect = with(|s| s.rdp_rect);
     match rdp::RdpSession::connect(parent, rect, &params) {
         Ok(session) => {
@@ -1516,13 +1631,67 @@ fn open_rdp(ui: &AppWindow, entry: &Entry, c: RdpCreds) {
             show_tabs(ui);
             ui.set_active_tab(index);
             redraw(ui);
-            ui.set_status(format!("Connexion RDP à {}:{}…", entry.host, entry.port).into());
+            focus::active_tab(ui);
+            ui.set_status(match typed {
+                Some(m) => rdptyped::hint(m).into(),
+                None => format!("Connexion RDP à {}:{}…", entry.host, entry.port).into(),
+            });
         }
         Err(e) => {
             with(|s| s.replace_tab = None);
             ui.set_status(format!("Session RDP impossible : {e}").into());
         }
     }
+}
+
+/// Starts maximized: once the window is on screen, Slint ignores the request
+/// before (`tries`: attempts left, 20 ms apart).
+fn maximize(ui: slint::Weak<AppWindow>, tries: u32) {
+    slint::Timer::single_shot(std::time::Duration::from_millis(20), move || {
+        let Some(app) = ui.upgrade() else { return };
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_MAXIMIZE};
+            let h = parent_hwnd(&app).map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+            match h.filter(|h| unsafe { IsWindowVisible(*h) }.as_bool()) {
+                Some(h) => unsafe {
+                    let _ = ShowWindow(h, SW_MAXIMIZE);
+                },
+                None if tries > 0 => maximize(ui, tries - 1),
+                None => {}
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tries;
+            app.window().set_maximized(true);
+        }
+    });
+}
+
+/// Keeps the reason of a crash in `crash.log`, next to the settings (never a
+/// secret: messages of internal errors and code locations only).
+fn log_crashes() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let path = settings::dir().join("crash.log");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = writeln!(
+                f,
+                "{t} Relay Desktop {} : {info}\n{}\n",
+                env!("CARGO_PKG_VERSION"),
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+        default(info);
+    }));
 }
 
 /// True while a Slint popup (context menu, combo box list) is open: it is
@@ -1567,6 +1736,12 @@ fn sync_rdp(ui: &AppWindow) {
     );
     let mut changed = Vec::new();
     let mut hidden = false;
+    let mut refused = Vec::new();
+    let mut opened = false;
+    let mut focused = None;
+    let session_keys = focus::owner() == focus::Owner::Session;
+    let requested = focus::requested();
+    let slots = tiles::rdp_slots(ui, covered);
     with(|s| {
         let stable = s.rdp_rect == rect;
         s.rdp_rect = rect;
@@ -1575,9 +1750,16 @@ fn sync_rdp(ui: &AppWindow) {
             let state = match r.state() {
                 rdp::State::Connected => "connected",
                 rdp::State::Connecting => "connecting",
+                // Saved password refused by the server policy: has to be typed.
+                rdp::State::Disconnected if x.state == "connecting" && r.typed_required() => "waiting",
                 rdp::State::Disconnected if x.state == "connecting" || x.state == "connected" => "closed",
                 rdp::State::Disconnected => x.state,
             };
+            if state == "waiting" {
+                refused.push((x.id, r.host().to_string()));
+            }
+            let just_opened = state == "connected" && x.state != "connected";
+            opened |= just_opened;
             if state != x.state {
                 x.state = state;
                 if state == "closed" {
@@ -1597,18 +1779,36 @@ fn sync_rdp(ui: &AppWindow) {
                 }
                 changed.push(x.title.clone());
             }
-            let visible = i as i32 == active && !covered && x.state != "closed" && rect.2 > 0 && rect.3 > 0;
-            if r.place(rect, visible) {
+            // Panes of the side-by-side view and detached windows have their own place.
+            let live = x.state != "closed" && x.state != "waiting";
+            let detached = tiles::is_detached(x.id);
+            let (rect, visible, focus, stable) = match slots.get(&x.id) {
+                Some(&(r, v, f)) => (r, v && live, f, tiles::stable(x.id, r)),
+                None => (
+                    rect,
+                    i as i32 == active && !covered && live && rect.2 > 0 && rect.3 > 0,
+                    true,
+                    stable,
+                ),
+            };
+            let keyboard = focus && !detached && session_keys;
+            if r.place(rect, visible, keyboard) {
                 hidden = true;
             }
-            if visible && activated {
+            if visible && keyboard && (activated || just_opened || requested) {
                 r.focus();
+            }
+            if !detached && r.has_focus() {
+                focused = Some(r.pointer_inside());
             }
             if visible && stable && x.state == "connected" {
                 r.resize_desktop(rect.2 as u32, rect.3 as u32);
             }
         }
     });
+    let (web_hidden, web_focused) = webtab::sync(ui, covered, activated || requested, session_keys, &slots);
+    hidden |= web_hidden;
+    focused = focused.or(web_focused);
     if hidden {
         // The renderer only repaints what changed: the pixels the RDP control left
         // (white band, dialog hidden behind it) would stay on screen otherwise.
@@ -1618,11 +1818,20 @@ fn sync_rdp(ui: &AppWindow) {
         show_tabs(ui);
         redraw(ui);
     }
+    focus::track(ui, focused.is_some(), focused == Some(true));
+    tiles::track_focus(ui);
+    if opened {
+        features::forget_secret();
+    }
+    for (id, host) in refused {
+        rdptyped::refused(ui, id, &host);
+    }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    log_crashes();
     let ui = AppWindow::new()?;
-    ui.window().set_maximized(true);
+    maximize(ui.as_weak(), 100);
     with(|s| s.settings = Settings::load());
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_dark_mode(with(|s| s.settings.theme.as_deref() != Some("light")));
@@ -1682,6 +1891,9 @@ fn main() -> Result<(), slint::PlatformError> {
         None => {}
     }));
     ui.on_delete_selected(h(|ui| {
+        if trash::delete(ui) {
+            return;
+        }
         if multisel::active() {
             return multisel::delete_all(ui);
         }
@@ -1744,6 +1956,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let w = ui.as_weak();
     ui.on_act(move |id| {
         if let Some(ui) = w.upgrade() {
+            if tiles::act(&ui, &id) || organize::act(&ui, &id) {
+                return;
+            }
             features::act(&ui, &id);
         }
     });
@@ -1912,17 +2127,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let w = ui.as_weak();
     ui.on_tab_activated(move |i| {
         if let Some(ui) = w.upgrade() {
-            if i >= 0 {
+            if i < 0 {
+                focus::active_tab(&ui);
+            } else {
+                tiles::activated(&ui, i);
                 fit_terminal(&ui);
-                sync_rdp(&ui);
+                focus::sync_soon(&ui);
+                focus::active_tab(&ui);
                 let state = active_session(&ui, |x| {
-                    x.rdp.as_ref().map(|r| {
-                        r.focus();
-                        match x.state {
-                            "closed" => x.banner.clone(),
-                            "connected" => format!("RDP connecté : {}", x.title),
-                            _ => format!("Connexion RDP : {}…", x.title),
-                        }
+                    x.rdp.as_ref().map(|_| match x.state {
+                        "closed" => x.banner.clone(),
+                        "connected" => format!("RDP connecté : {}", x.title),
+                        _ => format!("Connexion RDP : {}…", x.title),
                     })
                 });
                 if let Some(Some(text)) = state {
@@ -1934,6 +2150,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let w = ui.as_weak();
     ui.on_tab_closed(move |i| {
         let Some(ui) = w.upgrade() else { return };
+        let closed_id = with(|s| s.sessions.get(i as usize).map(|x| x.id));
         let active = ui.get_active_tab();
         let left = with(|s| {
             if (i as usize) < s.sessions.len() {
@@ -1956,6 +2173,12 @@ fn main() -> Result<(), slint::PlatformError> {
         if next >= 0 {
             fit_terminal(&ui);
         }
+        if let Some(id) = closed_id {
+            tiles::closed(&ui, id);
+        }
+        if active == i {
+            focus::active_tab(&ui);
+        }
     });
     let w = ui.as_weak();
     ui.on_term_size(move |width, height| {
@@ -1965,8 +2188,26 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let _term_timer = termui::install(&ui);
+    tiles::install(&ui);
+    snippets::install(&ui);
+    let _tunnel_timer = tunnels::install(&ui);
     let _files_timer = files::install(&ui);
+    let _web_timer = webtab::install(&ui);
+    let w = ui.as_weak();
+    ui.on_web_act(move |a| {
+        if let Some(ui) = w.upgrade() {
+            if let Some(id) = active_session(&ui, |x| x.id) {
+                webtab::act(&ui, id, &a);
+            }
+        }
+    });
+    let _kbd_timer = kbdint::install(&ui);
     connopts::init_lists(&ui);
+    organize::init(&ui);
+    trash::install(&ui);
+    passgen::install(&ui);
+    nettools::install(&ui);
+    credhistory::install(&ui);
     let w = ui.as_weak();
     ui.on_hl_act(move |a| {
         if let Some(ui) = w.upgrade() {
@@ -1991,7 +2232,7 @@ fn main() -> Result<(), slint::PlatformError> {
             replay::set_speed(&ui, i);
         }
     });
-    files::watch_drops(&ui);
+    focus::install(&ui);
     let w = ui.as_weak();
     ui.on_fb_act(move |a| {
         if let Some(ui) = w.upgrade() {
@@ -2021,7 +2262,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_session_area(move |x, y, width, height| {
         with(|s| s.session_area = (x, y, width, height));
         if let Some(ui) = w.upgrade() {
-            sync_rdp(&ui);
+            focus::sync_soon(&ui);
         }
     });
     let w = ui.as_weak();
@@ -2037,7 +2278,7 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(ui) = w.upgrade() {
             recorder::tick(&ui);
             replay::tick(&ui);
-            if ui.get_active_kind() == "pve" {
+            if ui.get_active_kind() == "pve" || tiles::any_console() {
                 redraw(&ui);
             }
         }
@@ -2079,7 +2320,9 @@ fn main() -> Result<(), slint::PlatformError> {
     } else if with(|s| s.settings.sources.is_empty()) {
         ui.invoke_add_source();
     }
-    ui.run()
+    let end = ui.run();
+    webtab::shutdown();
+    end
 }
 
 /// LANG and LC_ALL for the remote shell: language of this Windows session

@@ -192,6 +192,20 @@ pub struct ImportPlan {
     pub credentials: Vec<ImportCredential>,
     pub skipped: Vec<ImportSkipped>,
     pub warnings: Vec<String>,
+    /// Analysed format (rdm, mremoteng, putty, csv, keepass, bitwarden).
+    pub format: String,
+    /// CSV analysis: separator, header, columns, masked sample, mapping.
+    pub table: Option<ImportTable>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImportTable {
+    pub separator: String,
+    pub header: bool,
+    pub columns: Vec<String>,
+    pub sample: Vec<Vec<String>>,
+    pub mapping: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -236,6 +250,16 @@ pub struct ImportCredential {
     pub password: String,
     #[serde(skip)]
     pub private_key: String,
+    pub has_totp: bool,
+    /// Source group (password managers).
+    pub path: Vec<String>,
+    #[serde(skip)]
+    pub notes: String,
+    #[serde(skip)]
+    pub totp: String,
+    /// Name prefixed by the import folder and source group (the vault has no folders).
+    #[serde(skip)]
+    pub grouped: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -263,6 +287,16 @@ pub struct ImportOptions {
     pub root: String,
     pub ssh_default: String,
     pub rdp_default: String,
+    /// Format ("" = rdm) and analysis options.
+    pub format: String,
+    /// mRemoteNG master password (sent as a header, never in the URL).
+    pub password: String,
+    /// CSV: separator ("" = detection), header ("", "yes", "no"), mapping (None = detection).
+    pub separator: String,
+    pub header: String,
+    pub mapping: Option<Vec<String>>,
+    /// Password managers: also create the linked connection entries.
+    pub link: bool,
 }
 
 #[cfg(test)]

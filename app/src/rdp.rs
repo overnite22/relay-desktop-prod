@@ -5,6 +5,7 @@
 use relay_desktop_core::conn::{RdpOptions, Resolution};
 use zeroize::Zeroizing;
 
+#[derive(Clone)]
 pub struct Params {
     pub host: String,
     pub port: u16,
@@ -18,6 +19,9 @@ pub struct Params {
     pub opts: RdpOptions,
     /// Resolved desktop size mode (never `Default`).
     pub resolution: Resolution,
+    /// The server only accepts typed passwords: Windows asks for it, the saved
+    /// one is not sent.
+    pub typed: bool,
 }
 
 /// Connection state reported by the control (`Connected` property).
@@ -31,6 +35,23 @@ pub enum State {
 #[cfg(windows)]
 pub use imp::RdpSession;
 
+/// Diagnostics of the RDP control (settings applied, events, disconnection
+/// codes; never a secret), appended to %TEMP%\relay-rdp.log.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("relay-rdp.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{t} {msg}");
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{Params, State};
@@ -39,20 +60,21 @@ mod imp {
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::Arc;
     use windows::core::{s, w, IUnknown, Interface, BSTR, GUID, HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{HWND, VARIANT_FALSE, VARIANT_TRUE};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::Foundation::{HWND, POINT, RECT, VARIANT_FALSE, VARIANT_TRUE};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::System::Com::{
         IConnectionPoint, IConnectionPointContainer, IDispatch, IDispatch_Impl, IDispatch_Vtbl, ITypeInfo, DISPATCH_FLAGS, DISPATCH_METHOD,
-        DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, INVOKEKIND, INVOKE_FUNC, INVOKE_PROPERTYPUT,
+        DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, INVOKEKIND, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Ole::LoadTypeLib;
     use windows::Win32::System::Variant::{VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR, VT_I4};
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, MoveWindow, ShowWindow, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS,
+        CreateWindowExW, DestroyWindow, GetParent, GetWindowRect, MoveWindow, ShowWindow, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WS_CHILD,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     };
+    use zeroize::Zeroizing;
 
     /// Newest first: MsRdpClient12…9 NotSafeForScripting.
     const CLSIDS: [GUID; 4] = [
@@ -114,6 +136,17 @@ mod imp {
             _: *mut EXCEPINFO,
             _: *mut u32,
         ) -> windows::core::Result<()> {
+            unsafe {
+                let arg = params.as_ref().filter(|p| p.cArgs >= 1 && !p.rgvarg.is_null()).map(|p| {
+                    let v = &*(*p.rgvarg).Anonymous.Anonymous;
+                    if v.vt == VT_I4 {
+                        v.Anonymous.lVal.to_string()
+                    } else {
+                        format!("vt {}", v.vt.0)
+                    }
+                });
+                super::log(&format!("événement {id} ({})", arg.unwrap_or_default()));
+            }
             let target = match id {
                 DISPID_ON_DISCONNECTED => &self.disc,
                 DISPID_ON_FATAL_ERROR => &self.fatal,
@@ -143,6 +176,10 @@ mod imp {
         disc: Arc<AtomicI32>,
         fatal: Arc<AtomicI32>,
         events: Option<(IConnectionPoint, u32)>,
+        /// Parameters of a connection where Windows asks for the password.
+        retry: Params,
+        /// This connection asked for the password.
+        typed: bool,
     }
 
     fn variant(vt: windows::Win32::System::Variant::VARENUM, data: VARIANT_0_0_0) -> VARIANT {
@@ -321,10 +358,34 @@ mod imp {
         Err(format!("{member} : membre absent de mstscax.dll"))
     }
 
-    /// Calls `put_<prop>(VARIANT_BOOL)` of a IMsRdpClientNonScriptable* interface.
+    /// Calls `put_<prop>(VARIANT_BOOL)` of a IMsRdpClientNonScriptable* interface,
+    /// reads the value back and logs the result.
     fn put_nonscriptable_bool(unk: &IUnknown, prop: &str, value: bool) -> Result<(), String> {
-        let (iid, slot) = nonscriptable_slot(prop, INVOKE_PROPERTYPUT)?;
-        put_vtable_bool(unk, &iid, slot, value)
+        let r = nonscriptable_slot(prop, INVOKE_PROPERTYPUT).and_then(|(iid, slot)| put_vtable_bool(unk, &iid, slot, value));
+        let back = nonscriptable_slot(prop, INVOKE_PROPERTYGET)
+            .and_then(|(iid, slot)| get_vtable_bool(unk, &iid, slot))
+            .map_or_else(|e| format!("relecture impossible : {e}"), |v| format!("relu {v}"));
+        match &r {
+            Ok(()) => super::log(&format!("{prop} = {value} : appliqué, {back}")),
+            Err(e) => super::log(&format!("{prop} = {value} : ÉCHEC {e}, {back}")),
+        }
+        r
+    }
+
+    /// Calls a vtable-only `get_X(*mut VARIANT_BOOL)` through QueryInterface.
+    fn get_vtable_bool(unk: &IUnknown, iid: &GUID, slot: usize) -> Result<bool, String> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            unk.query(iid, &mut ptr).ok().map_err(|e| e.to_string())?;
+            let vtbl = *(ptr as *const *const usize);
+            let f: unsafe extern "system" fn(*mut c_void, *mut i16) -> windows::core::HRESULT = std::mem::transmute(*vtbl.add(slot));
+            let mut v = 0i16;
+            let hr = f(ptr, &mut v);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+            release(ptr);
+            hr.ok().map_err(|e| e.to_string())?;
+            Ok(v != 0)
+        }
     }
 
     /// IMsRdpClientNonScriptable::SendKeys: scan codes (key down / up) injected
@@ -455,6 +516,8 @@ mod imp {
                     disc,
                     fatal,
                     events,
+                    retry: Params { typed: true, ..p.clone() },
+                    typed: p.typed,
                 };
                 session
                     .configure(&unk, p, HWND(parent as *mut c_void))
@@ -488,7 +551,9 @@ mod imp {
             let _ = put(ax, "DisconnectedText", v_str("Session déconnectée"));
             let adv = get_dispatch(ax, "AdvancedSettings9").or_else(|_| get_dispatch(ax, "AdvancedSettings2"))?;
             put(&adv, "RDPPort", v_i4(p.port as i32))?;
-            if let Some(pw) = p.password.as_ref().filter(|s| !s.is_empty()) {
+            let password = p.password.as_ref().filter(|s| !s.is_empty() && !p.typed);
+            let has_password = password.is_some();
+            if let Some(pw) = password {
                 put(&adv, "ClearTextPassword", v_str(pw))?;
             }
             // Certificate warnings stay on unless the entry explicitly ignores them.
@@ -502,7 +567,8 @@ mod imp {
             // Scales a fixed size to the tab, and the desktop after leaving full screen;
             // no effect in full screen (the window is the size of the monitor).
             let _ = put(&adv, "SmartSizing", v_bool(true));
-            let _ = put(&adv, "GrabFocusOnConnect", v_bool(true));
+            // The keyboard is handed over by `focus.rs`, not while the user types elsewhere.
+            let _ = put(&adv, "GrabFocusOnConnect", v_bool(false));
             let mut perf = PERF_FONT_SMOOTHING | PERF_COMPOSITION;
             if !o.wallpaper {
                 perf |= PERF_NO_WALLPAPER;
@@ -536,14 +602,62 @@ mod imp {
                 let _ = put(ax, "FullScreen", v_bool(true));
             }
             // NLA (CredSSP) is only reachable through the non-scriptable interface.
-            let _ = put_vtable_bool(unk, &IID_NONSCRIPTABLE3, VT_PUT_ENABLE_CREDSSP, nla);
+            let r = put_vtable_bool(unk, &IID_NONSCRIPTABLE3, VT_PUT_ENABLE_CREDSSP, nla);
+            super::log(&format!("EnableCredSspSupport = {nla} : {r:?} (sécurité « {} »)", o.security));
             if o.security == "rdp" {
                 let _ = put_nonscriptable_bool(unk, "NegotiateSecurityLayer", false);
             }
-            // Some servers require interactive credentials even when Relay supplies a password.
             let _ = put_nonscriptable_bool(unk, "AllowCredentialSaving", false);
-            let _ = put_nonscriptable_bool(unk, "AllowPromptingForCredentials", true);
+            // With a password, a refusal must come back to Relay (clear reason in the tab)
+            // instead of the misleading "Your credentials did not work" of Windows.
+            // Without one, the control prompts (NLA) or the server shows its logon screen.
+            let _ = put_nonscriptable_bool(unk, "AllowPromptingForCredentials", !has_password);
+            if !has_password {
+                let _ = put_nonscriptable_bool(unk, "PromptForCredentials", true);
+            }
             Ok(())
+        }
+
+        /// The server refused the saved password and wants it typed (policy "Always
+        /// prompt for password upon connection").
+        pub fn typed_required(&self) -> bool {
+            let disc = self.disc.load(Ordering::Acquire);
+            let ext = get_i32(&self.ax, "ExtendedDisconnectReason").unwrap_or(0);
+            !self.typed && relay_desktop_core::conn::rdp_fresh_credentials_required(disc, ext)
+        }
+
+        pub fn host(&self) -> &str {
+            &self.retry.host
+        }
+
+        /// Saved password, for the user to paste it in the Windows prompt.
+        pub fn saved_password(&self) -> Option<Zeroizing<String>> {
+            self.retry.password.clone().filter(|s| !s.is_empty())
+        }
+
+        /// Connects again in the same place without sending the saved password:
+        /// Windows asks for it.
+        pub fn connect_typed(&mut self) -> bool {
+            let (parent, rect) = unsafe {
+                let parent = GetParent(self.hwnd).unwrap_or_default();
+                let mut r = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut r);
+                let mut origin = POINT { x: r.left, y: r.top };
+                let _ = ScreenToClient(parent, &mut origin);
+                (parent, (origin.x, origin.y, r.right - r.left, r.bottom - r.top))
+            };
+            super::log("mot de passe enregistré refusé par le serveur : nouvelle connexion avec saisie");
+            let p = self.retry.clone();
+            match Self::connect(parent.0 as isize, rect, &p) {
+                Ok(session) => {
+                    *self = session;
+                    true
+                }
+                Err(e) => {
+                    super::log(&format!("nouvelle connexion impossible : {e}"));
+                    false
+                }
+            }
         }
 
         pub fn state(&self) -> State {
@@ -562,6 +676,7 @@ mod imp {
             }
             let disc = self.disc.load(Ordering::Acquire);
             let ext = get_i32(&self.ax, "ExtendedDisconnectReason").unwrap_or(0);
+            super::log(&format!("déconnexion : code {disc}, motif étendu {ext}"));
             if let Some(t) = relay_desktop_core::conn::rdp_disconnect_text(disc, ext) {
                 return Some(t);
             }
@@ -575,9 +690,9 @@ mod imp {
             })
         }
 
-        /// Gives the keyboard focus to the session.
+        /// Gives the keyboard focus to the session (once shown, see `place`).
         pub fn focus(&self) {
-            if self.visible {
+            if self.visible && !self.has_focus() {
                 unsafe {
                     let _ = SetFocus(Some(self.hwnd));
                 }
@@ -586,21 +701,49 @@ mod imp {
 
         /// Places the control over the tab area (client pixels) and shows/hides it;
         /// true when it has just been hidden (the area it covered must be repainted).
-        pub fn place(&mut self, rect: (i32, i32, i32, i32), visible: bool) -> bool {
+        /// `keyboard`: the session has the keyboard, it takes the focus when shown.
+        pub fn place(&mut self, rect: (i32, i32, i32, i32), visible: bool, keyboard: bool) -> bool {
             let hidden = self.visible && !visible;
             unsafe {
                 if visible {
                     let _ = MoveWindow(self.hwnd, rect.0, rect.1, rect.2.max(1), rect.3.max(1), true);
                 }
                 if visible != self.visible {
+                    let had_focus = hidden && self.has_focus();
                     let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
-                    if visible {
-                        let _ = SetFocus(Some(self.hwnd));
-                    }
                     self.visible = visible;
+                    if had_focus {
+                        // Never leave the keyboard in a hidden window.
+                        let _ = SetFocus(GetParent(self.hwnd).ok());
+                    } else if visible && keyboard {
+                        self.focus();
+                    }
                 }
             }
             hidden
+        }
+
+        /// The pointer is over the session.
+        pub fn pointer_inside(&self) -> bool {
+            crate::focus::sys::pointer_in(self.hwnd.0 as isize)
+        }
+
+        /// Moves the control into another window (detached tab, or back to the
+        /// main window): the connection is kept.
+        pub fn reparent(&mut self, parent: isize) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(self.hwnd, Some(HWND(parent as *mut c_void)));
+            }
+        }
+
+        /// True when the keyboard focus is in the session (click in a pane).
+        pub fn has_focus(&self) -> bool {
+            unsafe {
+                let f = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+                self.visible
+                    && !f.is_invalid()
+                    && (f == self.hwnd || windows::Win32::UI::WindowsAndMessaging::IsChild(self.hwnd, f).as_bool())
+            }
         }
 
         /// Asks the server to adopt a new resolution (dynamic resolution, RDP 8.1+),
@@ -682,6 +825,9 @@ mod imp {
                 if let Some((cp, cookie)) = self.events.take() {
                     let _ = cp.Unadvise(cookie);
                 }
+                if self.has_focus() {
+                    let _ = SetFocus(GetParent(self.hwnd).ok());
+                }
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -703,7 +849,16 @@ impl RdpSession {
         None
     }
     pub fn focus(&self) {}
-    pub fn place(&mut self, _: (i32, i32, i32, i32), _: bool) {}
+    pub fn reparent(&mut self, _: isize) {}
+    pub fn has_focus(&self) -> bool {
+        false
+    }
+    pub fn place(&mut self, _: (i32, i32, i32, i32), _: bool, _: bool) -> bool {
+        false
+    }
+    pub fn pointer_inside(&self) -> bool {
+        false
+    }
     pub fn resize_desktop(&mut self, _: u32, _: u32) {}
     pub fn enter_full_screen(&mut self) -> bool {
         false
@@ -712,4 +867,16 @@ impl RdpSession {
         Err("disponible uniquement sous Windows".into())
     }
     pub fn disconnect(&self) {}
+    pub fn typed_required(&self) -> bool {
+        false
+    }
+    pub fn host(&self) -> &str {
+        ""
+    }
+    pub fn saved_password(&self) -> Option<Zeroizing<String>> {
+        None
+    }
+    pub fn connect_typed(&mut self) -> bool {
+        false
+    }
 }

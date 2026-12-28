@@ -124,7 +124,10 @@ fn load_saved(ui: &AppWindow) {
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             match r {
-                Ok(list) => with(|s| s.cmd.saved = list),
+                Ok(list) => {
+                    snippets::set(&ui, list.clone());
+                    with(|s| s.cmd.saved = list);
+                }
                 Err(e) => ui.set_status(format!("Commandes enregistrées indisponibles : {e}").into()),
             }
             fill_saved(&ui);
@@ -207,6 +210,7 @@ fn start(ui: &AppWindow, only: Option<Vec<usize>>) {
         sudo: ui.get_cmd_sudo(),
         timeout: Duration::from_secs(secs.clamp(1, 3600)),
         concurrency: 8,
+        prompter: Some(kbdint::prompter(ui, "")),
     };
     let weak = ui.as_weak();
     let done = ui.as_weak();
@@ -279,19 +283,26 @@ pub fn act(ui: &AppWindow, id: &str) -> bool {
                 ui.set_cmd_text(c.command.into());
                 ui.set_cmd_sudo(c.sudo);
                 ui.set_cmd_name(c.name.into());
+                ui.set_dialog_error(
+                    if relay_desktop_core::snippets::has_variables(&ui.get_cmd_text()) {
+                        "Cet extrait contient des variables ({host}, {?…}) : une exécution en masse ne les remplace pas, modifiez le texte."
+                    } else {
+                        ""
+                    }
+                    .into(),
+                );
             }
         }
         "cmd-save" => {
             let Some(src) = source() else { return true };
             let name = ui.get_cmd_name().trim().to_string();
-            // Same name as a saved command: update it.
-            let id = with(|s| s.cmd.saved.iter().find(|c| c.name == name).map(|c| c.id.clone())).unwrap_or_default();
+            // Same name as a saved command: update it (its snippet fields are kept).
+            let known = with(|s| s.cmd.saved.iter().find(|c| c.name == name).cloned()).unwrap_or_default();
             let c = SavedCommand {
-                id,
                 name,
                 command: ui.get_cmd_text().trim().to_string(),
                 sudo: ui.get_cmd_sudo(),
-                ..Default::default()
+                ..known
             };
             let weak = ui.as_weak();
             std::thread::spawn(move || {

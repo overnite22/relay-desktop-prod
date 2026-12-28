@@ -1,0 +1,14 @@
+{
+  "encrypted": false,
+  "folders": [{"id": "f1", "name": "Labo/Serveurs"}],
+  "items": [
+    {"id": "i1", "folderId": "f1", "type": 1, "name": "srv-lab-db", "notes": "Base de test",
+     "login": {"username": "postgres", "password": "Db-Synth-04", "totp": "JBSWY3DPEHPK3PXP",
+       "uris": [{"match": null, "uri": "ssh://203.0.113.20"}]},
+     "fields": [{"name": "Environnement", "value": "recette", "type": 0}, {"name": "Code PIN", "value": "1234", "type": 1}]},
+    {"id": "i2", "folderId": null, "type": 1, "name": "Portail", "login": {"username": "bob", "password": "Web-Synth-05", "uris": [{"uri": "https://portail.example.com"}]}},
+    {"id": "i3", "folderId": "f1", "type": 5, "name": "Clé de déploiement", "sshKey": {"privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\nU1lOVEhFVElD\n-----END OPENSSH PRIVATE KEY-----\n", "publicKey": "ssh-ed25519 AAAA", "keyFingerprint": "SHA256:x"}},
+    {"id": "i4", "type": 2, "name": "Note interne", "notes": "texte", "secureNote": {"type": 0}},
+    {"id": "i5", "type": 3, "name": "Carte", "card": {}}
+  ]
+}

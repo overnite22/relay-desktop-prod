@@ -1,0 +1,32 @@
+// Couleurs et petits composants des dialogues placés hors de app.slint.
+// Mêmes valeurs que `Theme` : app.slint importe ces fichiers, qui ne peuvent
+// donc pas l'importer en retour ; le mode suit Palette.color-scheme.
+import { Palette } from "std-widgets.slint";
+
+export global Tone {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> panel: dark ? #1b1c1f : #f3f4f6;
+    out property <color> hover: dark ? #33353b : #e8eef7;
+    out property <color> border: dark ? #3a3c42 : #d0d4db;
+    out property <color> text: dark ? #e4e4e7 : #1f2328;
+    out property <color> muted: dark ? #9a9ca5 : #646b75;
+    out property <color> selection: dark ? #2a4a75 : #cfe2fb;
+    out property <color> accent: dark ? #2b7de9 : #1f6fd8;
+    out property <color> good: dark ? #3fb950 : #1a7f37;
+    out property <color> warn: dark ? #e3b341 : #9a6700;
+    out property <color> bad: dark ? #f85149 : #cf222e;
+}
+
+// Libellé au-dessus d'un champ (équivalent de FormRow).
+export component Labeled inherits VerticalLayout {
+    in property <string> label;
+    spacing: 4px;
+    Text { text: root.label; font-size: 12px; color: Tone.muted; }
+    @children
+}
+
+export component Hint inherits Text {
+    color: Tone.muted;
+    font-size: 11px;
+    wrap: word-wrap;
+}
