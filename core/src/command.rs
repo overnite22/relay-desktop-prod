@@ -131,6 +131,7 @@ fn params(
         rows: 24,
         known_hosts: known_hosts.to_owned(),
         keepalive: 30,
+        router: src.router(entry),
         ..Default::default()
     })
 }

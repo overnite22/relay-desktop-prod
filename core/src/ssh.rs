@@ -46,6 +46,8 @@ pub struct Params {
     pub tunnels: crate::tunnel::Board,
     /// Only the tunnels: no terminal is opened.
     pub tunnels_only: bool,
+    /// Way to the server, when it may go through Relay.
+    pub router: Option<crate::route::Router>,
 }
 
 /// One keyboard-interactive question, shown as the server sent it.
@@ -76,6 +78,8 @@ pub enum Event {
     Connected {
         fingerprint: String,
         new_key: bool,
+        /// Carried by the Relay server.
+        relayed: bool,
     },
     Data(Vec<u8>),
     /// The pinned host key differs (sent just before `Closed`).
@@ -209,13 +213,17 @@ pub fn spawn(rt: &tokio::runtime::Handle, p: Params, events: impl Fn(Event) + Se
     tx
 }
 
+/// Authenticated connection.
+struct Opened {
+    session: client::Handle<Client>,
+    fingerprint: String,
+    new_key: bool,
+    relayed: bool,
+}
+
 /// Connects, checks the pinned host key and authenticates; a changed host key
 /// is also returned in `changed`.
-async fn open(
-    p: &Params,
-    changed: &mut Option<KeyChange>,
-    forwards: crate::tunnel::Forwards,
-) -> Result<(client::Handle<Client>, String, bool), String> {
+async fn open(p: &Params, changed: &mut Option<KeyChange>, forwards: crate::tunnel::Forwards) -> Result<Opened, String> {
     let check = Arc::new(Mutex::new(None));
     let handler = Client {
         host_id: format!("{}:{}", p.host, p.port),
@@ -228,7 +236,21 @@ async fn open(
         keepalive_interval: (p.keepalive > 0).then(|| std::time::Duration::from_secs(p.keepalive.into())),
         ..Default::default()
     });
-    let connect = client::connect(config, (p.host.as_str(), p.port), handler);
+    let mut relayed = false;
+    let stream = match &p.router {
+        Some(r) => {
+            let (stream, way) = r.connect(&p.host, p.port).await?;
+            relayed = way == crate::route::Way::Relay;
+            Some(stream)
+        }
+        None => None,
+    };
+    let connect = async {
+        match stream {
+            Some(s) => client::connect_stream(config, s, handler).await,
+            None => client::connect(config, (p.host.as_str(), p.port), handler).await,
+        }
+    };
     let mut session = match tokio::time::timeout(std::time::Duration::from_secs(15), connect).await {
         Err(_) => return Err(format!("{}:{} ne répond pas", p.host, p.port)),
         Ok(Err(e)) => {
@@ -254,7 +276,12 @@ async fn open(
         let _ = session.disconnect(russh::Disconnect::ByApplication, "", "fr").await;
         return Err(e);
     }
-    Ok((session, fingerprint, new_key))
+    Ok(Opened {
+        session,
+        fingerprint,
+        new_key,
+        relayed,
+    })
 }
 
 /// Methods the server still accepts, from its last refusal (`None`: not
@@ -534,10 +561,20 @@ async fn run(p: Params, mut rx: mpsc::UnboundedReceiver<Input>, events: impl Fn(
         events(Event::KeyChanged(k));
     }
     let Some(opened) = opened else { return Ok(()) };
-    let (session, fingerprint, new_key) = opened?;
+    let Opened {
+        session,
+        fingerprint,
+        new_key,
+        relayed,
+    } = opened?;
     let session = Arc::new(session);
+    let connected = Event::Connected {
+        fingerprint,
+        new_key,
+        relayed,
+    };
     if p.tunnels_only {
-        events(Event::Connected { fingerprint, new_key });
+        events(connected);
         let tunnels = crate::tunnel::run(session.clone(), forwards, p.tunnels.clone());
         let result = loop {
             tokio::select! {
@@ -563,7 +600,7 @@ async fn run(p: Params, mut rx: mpsc::UnboundedReceiver<Input>, events: impl Fn(
         let _ = channel.set_env(false, name.as_str(), value.as_str()).await;
     }
     channel.request_shell(false).await.map_err(|e| e.to_string())?;
-    events(Event::Connected { fingerprint, new_key });
+    events(connected);
     let tunnels = crate::tunnel::run(session.clone(), forwards, p.tunnels.clone());
 
     let mut early = early.into_iter();
@@ -636,7 +673,12 @@ pub struct ExecOutput {
 /// Runs `command` without a terminal; stdout and stderr are merged and kept
 /// up to `max_output` bytes. `stdin` is written first (sudo password).
 pub async fn exec(p: &Params, command: &str, stdin: Option<Zeroizing<String>>, max_output: usize) -> Result<ExecOutput, String> {
-    let (session, fingerprint, new_key) = open(p, &mut None, Default::default()).await?;
+    let Opened {
+        session,
+        fingerprint,
+        new_key,
+        ..
+    } = open(p, &mut None, Default::default()).await?;
     let mut channel = session.channel_open_session().await.map_err(|e| e.to_string())?;
     channel.exec(true, command).await.map_err(|e| e.to_string())?;
     if let Some(input) = stdin {

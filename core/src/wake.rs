@@ -4,7 +4,6 @@
 //! (`internal/store/wake.go`).
 
 use crate::organize::{set, text};
-use crate::probe;
 use crate::source::{Error, Result};
 use serde_json::{Map, Value};
 use std::net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs, UdpSocket};
@@ -173,6 +172,7 @@ pub fn wait_port(
     port: u16,
     limit: Duration,
     stop: &AtomicBool,
+    mut ready: impl FnMut() -> bool,
     mut wake: impl FnMut() -> std::result::Result<(), String>,
     mut progress: impl FnMut(Duration),
 ) -> std::result::Result<Duration, String> {
@@ -188,7 +188,7 @@ pub fn wait_port(
         }
         progress(start.elapsed());
         let round = Instant::now();
-        if probe::tcp(host, port, Duration::from_secs(2)).ok {
+        if ready() {
             return Ok(start.elapsed());
         }
         while round.elapsed() < Duration::from_secs(1) && !stop.load(Ordering::Relaxed) {
@@ -201,6 +201,7 @@ pub fn wait_port(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe;
     use serde_json::json;
 
     fn map(v: Value) -> Map<String, Value> {
@@ -284,6 +285,7 @@ mod tests {
             addr.port(),
             Duration::from_secs(10),
             &stop,
+            || probe::tcp("127.0.0.1", addr.port(), Duration::from_secs(2)).ok,
             || {
                 sent += 1;
                 Ok(())
@@ -294,6 +296,6 @@ mod tests {
         assert_eq!(sent, 1, "un seul envoi en moins de 15 s");
         boot.join().unwrap();
         stop.store(true, Ordering::Relaxed);
-        assert!(wait_port("127.0.0.1", 1, Duration::from_secs(10), &stop, || Ok(()), |_| ()).is_err());
+        assert!(wait_port("127.0.0.1", 1, Duration::from_secs(10), &stop, || false, || Ok(()), |_| ()).is_err());
     }
 }

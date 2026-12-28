@@ -778,7 +778,7 @@ impl Drop for Registered {
 
 /// SOCKS5 server side (RFC 1928): no authentication, CONNECT only. Names are
 /// resolved by the SSH server.
-mod socks {
+pub(crate) mod socks {
     use super::*;
 
     pub const OK: u8 = 0;

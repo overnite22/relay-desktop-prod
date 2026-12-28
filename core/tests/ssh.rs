@@ -41,7 +41,7 @@ fn live_ssh_session() {
 
     let (input, rx, _rt) = session(&known);
     match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
-        Event::Connected { new_key, fingerprint } => assert!(new_key && fingerprint.starts_with("SHA256:")),
+        Event::Connected { new_key, fingerprint, .. } => assert!(new_key && fingerprint.starts_with("SHA256:")),
         other => panic!("{other:?}"),
     }
     input.send(Input::Resize(120, 40)).unwrap();

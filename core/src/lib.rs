@@ -25,6 +25,8 @@ pub mod pairing;
 pub mod passgen;
 pub mod probe;
 pub mod rdmimport;
+pub mod reach;
+pub mod route;
 pub mod server;
 pub mod sftp;
 pub mod snippets;

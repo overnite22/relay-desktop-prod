@@ -2,9 +2,11 @@
 //! settings stored in the `settings` object of the entry (see core::conn).
 
 use super::*;
+use crate::settings::SourceCfg;
 use relay_desktop_core::charset::{Charset, CHARSETS};
 use relay_desktop_core::conn::{Audio, Gateway, KeyHook, VncOptions, COLOR_DEPTHS, RDP_SECURITY, SSH_SCHEMES, TERM_FONTS, VNC_DEPTHS};
 use relay_desktop_core::highlight::{self, Rule};
+use relay_desktop_core::route::Mode;
 use relay_desktop_core::termtheme;
 use relay_desktop_core::webfill::{OpenIn, WebOptions};
 
@@ -228,7 +230,7 @@ const GLOBAL_RES: [Resolution; 3] = [Resolution::Fit, Resolution::Fixed, Resolut
 /// Options window (Aide → Options).
 pub fn open_options(ui: &AppWindow) {
     with(|s| {
-        let o = &s.settings;
+        let o = &mut s.settings;
         ui.set_o_theme(i32::from(o.theme.as_deref() == Some("light")));
         ui.set_o_auto_update(o.auto_update);
         let font = o.term_font.as_deref().unwrap_or("Consolas");
@@ -243,9 +245,23 @@ pub fn open_options(ui: &AppWindow) {
         ui.set_o_rdp_width(num(o.rdp_width));
         ui.set_o_rdp_height(num(o.rdp_height));
         ui.set_o_web_open(i32::from(o.web_open.as_deref() == Some("browser")));
+        ui.set_o_route(current_source(o).map_or(0, |c| route_index(c.route())));
     });
     ui.set_dialog_error("".into());
     ui.set_dialog("options".into());
+}
+
+/// Choices of the "connections through the server" lists.
+pub const ROUTES: [Mode; 3] = [Mode::Auto, Mode::Always, Mode::Never];
+
+pub fn route_index(m: Mode) -> i32 {
+    ROUTES.iter().position(|r| *r == m).unwrap_or(0) as i32
+}
+
+/// Settings of the open source.
+fn current_source(o: &mut Settings) -> Option<&mut SourceCfg> {
+    let id = o.last.clone()?;
+    o.sources.iter_mut().find(|c| c.id == id)
 }
 
 pub fn submit_options(ui: &AppWindow) {
@@ -270,6 +286,7 @@ pub fn submit_options(ui: &AppWindow) {
         Err(e) => return ui.set_dialog_error(e.into()),
     };
     let light = ui.get_o_theme() == 1;
+    let route = ROUTES.get(ui.get_o_route().max(0) as usize).copied().unwrap_or_default();
     let saved = with(|s| {
         let o = &mut s.settings;
         o.theme = Some(if light { "light" } else { "dark" }.into());
@@ -286,8 +303,14 @@ pub fn submit_options(ui: &AppWindow) {
         o.rdp_resolution = Some(res.key().into());
         (o.rdp_width, o.rdp_height) = if res == Resolution::Fixed { (w, h) } else { (0, 0) };
         o.web_open = (ui.get_o_web_open() == 1).then(|| "browser".into());
+        if let Some(c) = current_source(o).filter(|c| matches!(c.kind, SourceKind::Server { .. })) {
+            c.route = (route != Mode::Auto).then(|| route.key().into());
+        }
         o.save()
     });
+    if let Some(src) = source() {
+        src.set_route(route);
+    }
     if let Err(e) = saved {
         return ui.set_dialog_error(format!("Enregistrement des options : {e}").into());
     }

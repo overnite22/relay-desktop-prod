@@ -2,6 +2,8 @@ use super::{body, loader, shortcut, Area, Login, Secret};
 use crate::{add_session, close_dialog, features, focus, parent_hwnd, redraw, settings, show_tabs, source, tiles, with};
 use crate::{AppWindow, Session, WebInfo};
 use relay_desktop_core::layout::Rect;
+use relay_desktop_core::nettools as net;
+use relay_desktop_core::route::{Router, Way, WebProxy};
 use relay_desktop_core::webfill::{self as wf, CertChoice, Done, Found, WebOptions};
 use relay_desktop_core::{Entry, SecretField};
 use serde_json::{json, Value};
@@ -52,7 +54,9 @@ thread_local! {
     static UI: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
     static QUEUE: RefCell<VecDeque<Task>> = const { RefCell::new(VecDeque::new()) };
     static WAITING: RefCell<HashMap<u64, Revealed>> = RefCell::new(HashMap::new());
-    static ENV: RefCell<EnvState> = const { RefCell::new(EnvState::None) };
+    /// Engines of the pages opened from here, and through the server.
+    static ENVS: RefCell<[EnvState; 2]> = const { RefCell::new([EnvState::None, EnvState::None]) };
+    static PROXY: RefCell<Option<WebProxy>> = const { RefCell::new(None) };
     static WEBS: RefCell<HashMap<u64, Rc<WebSession>>> = RefCell::new(HashMap::new());
     /// Untrusted certificates accepted while Relay runs (host, SHA-256).
     static ACCEPTED: RefCell<HashSet<(String, String)>> = RefCell::new(HashSet::new());
@@ -103,16 +107,29 @@ pub fn available() -> bool {
     loader::version().is_some()
 }
 
-/// The WebView2 environment, shared by every tab (one browser process).
-fn environment(then: Box<dyn FnOnce(Env)>) {
+/// Local proxy of the pages that go through the server.
+fn proxy<R>(f: impl FnOnce(&WebProxy) -> R) -> Result<R, String> {
+    PROXY.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.is_none() {
+            *p = Some(crate::rt().block_on(WebProxy::start())?);
+        }
+        Ok(f(p.as_ref().unwrap()))
+    })
+}
+
+/// The WebView2 environment, shared by every tab (one browser process). The
+/// proxy is an option of the browser: the pages that go through the server
+/// (`relay`) have another one, with its own data folder.
+fn environment(relay: bool, then: Box<dyn FnOnce(Env)>) {
     enum Next {
         Use(ICoreWebView2Environment, Box<dyn FnOnce(Env)>),
         Start,
         Wait,
     }
-    let next = ENV.with(|e| {
-        let mut e = e.borrow_mut();
-        match &mut *e {
+    let next = ENVS.with(|e| {
+        let e = &mut e.borrow_mut()[usize::from(relay)];
+        match e {
             EnvState::Ready(env) => Next::Use(env.clone(), then),
             EnvState::Creating(v) => {
                 v.push(then);
@@ -132,28 +149,36 @@ fn environment(then: Box<dyn FnOnce(Env)>) {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(settings::dir)
                 .join("Relay")
-                .join("WebView2");
-            let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|r, env| {
+                .join(if relay { "WebView2-Relay" } else { "WebView2" });
+            let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |r, env| {
                 created(
+                    relay,
                     r.map_err(|e| e.message())
                         .and_then(|()| env.ok_or_else(|| "environnement absent".into())),
                 );
                 Ok(())
             }));
-            let options: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
+            let options = CoreWebView2EnvironmentOptions::default();
+            if relay {
+                match proxy(WebProxy::addr) {
+                    Ok(a) => unsafe { options.set_additional_browser_arguments(format!("--proxy-server=socks5://{a}")) },
+                    Err(e) => return created(relay, Err(e)),
+                }
+            }
+            let options: ICoreWebView2EnvironmentOptions = options.into();
             if let Err(e) = loader::create(&HSTRING::from(data.as_os_str()), &options, &done) {
-                created(Err(e.message()));
+                created(relay, Err(e.message()));
             }
         }
     }
 }
 
-fn created(env: Env) {
+fn created(relay: bool, env: Env) {
     let state = match &env {
         Ok(env) => EnvState::Ready(env.clone()),
         Err(_) => EnvState::None,
     };
-    if let EnvState::Creating(waiting) = ENV.with(|e| e.replace(state)) {
+    if let EnvState::Creating(waiting) = ENVS.with(|e| std::mem::replace(&mut e.borrow_mut()[usize::from(relay)], state)) {
         for then in waiting {
             then(env.clone());
         }
@@ -220,6 +245,8 @@ pub struct WebSession {
     watch: Cell<Option<Instant>>,
     filling: Cell<Option<Instant>>,
     auth_tries: Cell<u32>,
+    /// Page reached through the Relay server.
+    relayed: Cell<bool>,
 }
 
 fn get(id: u64) -> Option<Rc<WebSession>> {
@@ -274,6 +301,11 @@ pub fn open(ui: &AppWindow, entry: &Entry, login: Login) -> Result<(), String> {
     let origin = wf::origin(&home).ok_or("adresse invalide")?;
     let host = host_window(parent_hwnd(ui).ok_or("fenêtre principale introuvable")?)?;
     let source = with(|s| s.settings.last.clone()).unwrap_or_default();
+    let address = Entry {
+        url: home.clone(),
+        ..entry.clone()
+    };
+    let router = crate::router_of(entry).and_then(|r| net::entry_target(&address).map(|(host, port)| (r, host, port)));
     let web = WebSession::new(
         entry.id.clone(),
         entry.name.clone(),
@@ -284,7 +316,7 @@ pub fn open(ui: &AppWindow, entry: &Entry, login: Login) -> Result<(), String> {
         Rc::new(login),
         host,
     );
-    show(ui, web, entry.id.clone(), None);
+    show(ui, web, entry.id.clone(), None, router);
     Ok(())
 }
 
@@ -304,10 +336,11 @@ fn open_popup(ui: &AppWindow, from: &WebSession, popup: Popup) {
         host,
     );
     // No entry id: not reopened by "Reconnecter" or by a workspace.
-    show(ui, web, String::new(), Some(popup));
+    web.relayed.set(from.relayed.get());
+    show(ui, web, String::new(), Some(popup), None);
 }
 
-fn show(ui: &AppWindow, web: Rc<WebSession>, entry_id: String, popup: Option<Popup>) {
+fn show(ui: &AppWindow, web: Rc<WebSession>, entry_id: String, popup: Option<Popup>, router: Option<(Router, String, u16)>) {
     WEBS.with(|w| w.borrow_mut().insert(web.id, web.clone()));
     let index = with(|s| {
         add_session(
@@ -337,14 +370,46 @@ fn show(ui: &AppWindow, web: Rc<WebSession>, entry_id: String, popup: Option<Pop
     redraw(ui);
     focus::active_tab(ui);
     ui.set_status(web.opening().into());
-    let weak = Rc::downgrade(&web);
-    later(move |_| {
-        environment(Box::new(move |env| {
-            let Some(web) = weak.upgrade() else { return };
-            if let Err(e) = env.and_then(|env| web.create(&env, popup).map_err(|e| e.message())) {
-                web.fail(format!("Moteur web indisponible : {e}"));
+    let Some((router, host, port)) = router else {
+        return start(&web, popup);
+    };
+    let id = web.id;
+    crate::rt().spawn(async move {
+        let reached = router.connect(&host, port).await.map(|(_, way)| way);
+        let (r, h) = (router.clone(), host.clone());
+        let by_relay = tokio::task::spawn_blocking(move || r.ways(&h)[0] == Way::Relay)
+            .await
+            .unwrap_or(false);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(web) = get(id) else { return };
+            let way = match reached {
+                Ok(way) => way,
+                Err(e) if by_relay => return web.fail(format!("Page inaccessible : {e}")),
+                // The page tells it, or the proxy of Windows reaches the site.
+                Err(_) => Way::Direct,
+            };
+            if way == Way::Relay && proxy(|p| p.add(&host, port, router)).is_ok() {
+                web.relayed.set(true);
+                status(format!("{} : page par le serveur Relay", web.name));
             }
-        }));
+            start(&web, None);
+        });
+    });
+}
+
+/// Creates the page in the engine of its way.
+fn start(web: &Rc<WebSession>, popup: Option<Popup>) {
+    let (weak, relay) = (Rc::downgrade(web), web.relayed.get());
+    later(move |_| {
+        environment(
+            relay,
+            Box::new(move |env| {
+                let Some(web) = weak.upgrade() else { return };
+                if let Err(e) = env.and_then(|env| web.create(&env, popup).map_err(|e| e.message())) {
+                    web.fail(format!("Moteur web indisponible : {e}"));
+                }
+            }),
+        );
     });
 }
 
@@ -417,6 +482,7 @@ impl WebSession {
             watch: Cell::new(None),
             filling: Cell::new(None),
             auth_tries: Cell::new(0),
+            relayed: Cell::new(false),
         })
     }
 
@@ -601,11 +667,11 @@ impl WebSession {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                     a.ProcessFailedKind(&mut kind)?;
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-                        ENV.with(|e| {
-                            if matches!(&*e.borrow(), EnvState::Ready(_)) {
-                                e.replace(EnvState::None);
-                            }
+                        let gone = ENVS.with(|e| {
+                            let e = &mut e.borrow_mut()[usize::from(t.relayed.get())];
+                            matches!(e, EnvState::Ready(_)).then(|| std::mem::replace(e, EnvState::None))
                         });
+                        drop(gone);
                         t.fail("Le moteur web s'est arrêté.".into());
                     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
                         t.fail("La page s'est arrêtée de façon inattendue.".into());
@@ -1451,5 +1517,7 @@ pub fn shutdown() {
     }
     QUEUE.with(|q| q.borrow_mut().clear());
     WAITING.with(|w| w.borrow_mut().clear());
-    ENV.with(|e| e.replace(EnvState::None));
+    let envs = ENVS.with(|e| e.replace([EnvState::None, EnvState::None]));
+    drop(envs);
+    PROXY.with(|p| p.borrow_mut().take());
 }

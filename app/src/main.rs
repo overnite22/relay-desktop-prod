@@ -467,6 +467,7 @@ fn disconnect(ui: &AppWindow) {
 }
 
 fn attach(ui: &AppWindow, cfg: &SourceCfg, src: Arc<dyn DataSource>, label: String) {
+    src.set_route(cfg.route());
     with(|s| {
         s.source = Some(src);
         s.settings.last = Some(cfg.id.clone());
@@ -915,6 +916,7 @@ fn submit_source(ui: &AppWindow) {
                         id: uuid::Uuid::new_v4().to_string(),
                         name,
                         kind: SourceKind::Server { url: p.server.clone() },
+                        route: None,
                     };
                     if let Err(e) = settings::save_token(&cfg.id, &p.token) {
                         return fail(ui, e);
@@ -960,6 +962,7 @@ fn submit_source(ui: &AppWindow) {
                         id: uuid::Uuid::new_v4().to_string(),
                         name,
                         kind: SourceKind::Local { path: path.clone() },
+                        route: None,
                     };
                     with(|s| s.settings.sources.push(cfg.clone()));
                     show_sources(ui, Some(&cfg.id));
@@ -1152,6 +1155,7 @@ fn launch(ui: &AppWindow, id: &str, external: bool) {
                     port: launched.port,
                     password: password.unwrap_or_default(),
                     opts: relay_desktop_core::conn::VncOptions::from_settings(&launched.settings),
+                    router: router_of(&launched),
                 };
                 open_pve(ui, &launched, target)
             }
@@ -1174,7 +1178,10 @@ fn open_pve(ui: &AppWindow, entry: &Entry, target: pve::Target) {
         s.next_session
     });
     let w = ui.as_weak();
-    let console = pve::spawn(target, move |state, banner| session_event(w.clone(), id, state, banner));
+    let console = pve::spawn(target, move |state, banner| match state {
+        "relayed" => say_relayed(w.clone()),
+        _ => session_event(w.clone(), id, state, banner),
+    });
     let index = with(|s| {
         add_session(
             s,
@@ -1366,6 +1373,17 @@ fn session_event(weak: slint::Weak<AppWindow>, id: u64, state: &'static str, ban
     });
 }
 
+/// Way to the machine of an entry of the current source.
+fn router_of(entry: &Entry) -> Option<relay_desktop_core::route::Router> {
+    source()?.router(entry)
+}
+
+const RELAYED: &str = "Session connectée, par le serveur Relay";
+
+fn say_relayed(weak: slint::Weak<AppWindow>) {
+    let _ = weak.upgrade_in_event_loop(|ui| ui.set_status(RELAYED.into()));
+}
+
 fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
     if tunnels::take_only(&entry.id) {
         return tunnels::open_only(ui, entry, c);
@@ -1442,6 +1460,7 @@ fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
         prompter: Some(kbdint::prompter(ui, &entry.name)),
         tunnels: tunnels::board_for(id, entry),
         tunnels_only: false,
+        router: router_of(entry),
     };
     let (weak, t2, flag) = (ui.as_weak(), term.clone(), redraw_flag.clone());
     // "Ouvrir et enregistrer": asciicast file next to the settings.
@@ -1476,13 +1495,20 @@ fn open_ssh(ui: &AppWindow, entry: &Entry, c: SshCreds) {
                 });
             }
         }
-        ssh::Event::Connected { fingerprint, new_key } => {
+        ssh::Event::Connected {
+            fingerprint,
+            new_key,
+            relayed,
+        } => {
             let note = if new_key {
                 format!("Première connexion : clé d'hôte enregistrée ({fingerprint})")
             } else {
                 String::new()
             };
             session_event(weak.clone(), id, "connected", note);
+            if relayed && !new_key {
+                say_relayed(weak.clone());
+            }
         }
         ssh::Event::KeyChanged(change) => {
             let weak = weak.clone();
@@ -1550,7 +1576,36 @@ fn parent_hwnd(ui: &AppWindow) -> Option<isize> {
     }
 }
 
+/// The RDP control opens its own connection: it is given the address of the
+/// machine, or of a local door when the session goes through the server.
 fn open_rdp(ui: &AppWindow, entry: &Entry, c: RdpCreds) {
+    use relay_desktop_core::route::Reach;
+    let Some(router) = router_of(entry) else {
+        return start_rdp(ui, entry, c, None);
+    };
+    let (host, port, entry) = (entry.host.clone(), entry.port, entry.clone());
+    // Another entry opened meanwhile must not take the tab being reconnected.
+    let replace = with(|s| s.replace_tab.take());
+    bg(
+        ui,
+        &format!("Connexion à {}…", entry.name),
+        move || rt().block_on(router.door(&host, port)).map_err(Error::Invalid),
+        move |ui, r| match r {
+            Ok(Reach::Direct) => {
+                with(|s| s.replace_tab = replace);
+                start_rdp(ui, &entry, c, None);
+            }
+            Ok(Reach::Relay(door)) => {
+                with(|s| s.replace_tab = replace);
+                start_rdp(ui, &entry, c, Some(Arc::new(door)));
+                ui.set_status(format!("{} : session par le serveur Relay", entry.name).into());
+            }
+            Err(e) => ui.set_status(format!("Ouverture impossible : {e}").into()),
+        },
+    );
+}
+
+fn start_rdp(ui: &AppWindow, entry: &Entry, c: RdpCreds, door: Option<Arc<relay_desktop_core::route::Door>>) {
     let Some(parent) = parent_hwnd(ui) else {
         ui.set_status("Fenêtre principale introuvable pour la session RDP.".into());
         return;
@@ -1587,6 +1642,7 @@ fn open_rdp(ui: &AppWindow, entry: &Entry, c: RdpCreds) {
         resolution: opts.resolution.or(global),
         opts,
         typed: typed.is_some(),
+        door,
     };
     if typed == Some(rdptyped::Mode::Copy) {
         if let Some(pw) = params.password.clone().filter(|p| !p.is_empty()) {

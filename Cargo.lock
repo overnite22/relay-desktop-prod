@@ -4882,7 +4882,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "relay-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "fontdue",
@@ -4910,11 +4910,12 @@ dependencies = [
 
 [[package]]
 name = "relay-desktop-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2 0.5.3",
  "base64",
+ "futures-util",
  "hmac 0.12.1",
  "image",
  "libc",
@@ -4934,6 +4935,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "ureq",
  "url",
  "uuid",

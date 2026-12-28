@@ -22,6 +22,19 @@ pub struct Params {
     /// The server only accepts typed passwords: Windows asks for it, the saved
     /// one is not sent.
     pub typed: bool,
+    /// Local door of a session carried by the Relay server, open as long as it.
+    pub door: Option<std::sync::Arc<relay_desktop_core::route::Door>>,
+}
+
+impl Params {
+    /// Address the control connects to.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn target(&self) -> (String, u16) {
+        match &self.door {
+            Some(d) => (d.addr().ip().to_string(), d.addr().port()),
+            None => (self.host.clone(), self.port),
+        }
+    }
 }
 
 /// Connection state reported by the control (`Connected` property).
@@ -537,7 +550,8 @@ mod imp {
                 _ => (p.width, p.height),
             };
             self.size = (w, h);
-            put(ax, "Server", v_str(&p.host))?;
+            let (server, port) = p.target();
+            put(ax, "Server", v_str(&server))?;
             if !p.username.is_empty() {
                 put(ax, "UserName", v_str(&p.username))?;
             }
@@ -550,7 +564,7 @@ mod imp {
             let _ = put(ax, "ConnectingText", v_str("Connexion en cours…"));
             let _ = put(ax, "DisconnectedText", v_str("Session déconnectée"));
             let adv = get_dispatch(ax, "AdvancedSettings9").or_else(|_| get_dispatch(ax, "AdvancedSettings2"))?;
-            put(&adv, "RDPPort", v_i4(p.port as i32))?;
+            put(&adv, "RDPPort", v_i4(port.into()))?;
             let password = p.password.as_ref().filter(|s| !s.is_empty() && !p.typed);
             let has_password = password.is_some();
             if let Some(pw) = password {

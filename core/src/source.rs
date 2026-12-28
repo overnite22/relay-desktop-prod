@@ -36,6 +36,25 @@ pub trait DataSource: crate::history::Recycle + Send + Sync {
     fn delete_credential(&self, id: &str) -> Result<()>;
     fn reveal(&self, credential_id: &str, field: SecretField) -> Result<String>;
 
+    /// Way to the machine of `entry` when it may go through the server (`None`: directly).
+    fn router(&self, _entry: &Entry) -> Option<crate::route::Router> {
+        None
+    }
+    /// Choice made for the source; entries may override it.
+    fn set_route(&self, _mode: crate::route::Mode) {}
+    /// Port of an entry tested now by the server.
+    fn remote_probe(&self, _id: &str) -> Result<crate::probe::Probe> {
+        Err(Error::NotFound)
+    }
+    /// Last results of the server, by `host:port`.
+    fn remote_probes(&self) -> Result<std::collections::HashMap<String, crate::probe::Probe>> {
+        Ok(Default::default())
+    }
+    /// Magic packet sent from the network of the server.
+    fn remote_wake(&self, _id: &str) -> Result<()> {
+        Err(Error::NotFound)
+    }
+
     /// Previous versions of a credential, latest first.
     fn credential_history(&self, id: &str) -> Result<Vec<crate::CredentialVersion>>;
     fn reveal_version(&self, id: &str, version: &str, field: SecretField) -> Result<String>;

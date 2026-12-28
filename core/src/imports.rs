@@ -1222,7 +1222,8 @@ mod tests {
         let err = load("mremoteng", "confCons-protege.xml", |_| {}).unwrap_err().to_string();
         assert!(err.contains("mot de passe maître"), "{err}");
         assert!(load("mremoteng", "confCons-protege.xml", |o| o.password = "faux".into()).is_err());
-        check_mremoteng(&load("mremoteng", "confCons-protege.xml", |o| o.password = "Maitre-Synth-09".into()).unwrap()); // gitleaks:allow (synthetic)
+        let password = "Maitre-Synth-09"; // gitleaks:allow
+        check_mremoteng(&load("mremoteng", "confCons-protege.xml", |o| o.password = password.into()).unwrap());
     }
 
     #[test]

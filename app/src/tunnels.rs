@@ -122,6 +122,7 @@ pub fn open_only(ui: &AppWindow, entry: &Entry, c: SshCreds) {
         prompter: Some(kbdint::prompter(ui, &entry.name)),
         tunnels: board.clone(),
         tunnels_only: true,
+        router: crate::router_of(entry),
         ..Default::default()
     };
     let weak = ui.as_weak();

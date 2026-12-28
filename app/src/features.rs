@@ -3,7 +3,8 @@
 //! credentials, audit log, workspaces, theme and navigation.
 
 use super::*;
-use relay_desktop_core::probe::{self, Probe};
+use relay_desktop_core::probe::Probe;
+use relay_desktop_core::reach;
 use relay_desktop_core::{AuditEvent, Workspace};
 use std::time::Duration;
 
@@ -70,27 +71,28 @@ pub fn after_load(ui: &AppWindow) {
     probe_entries(ui, None);
 }
 
-/// Tests the TCP port of the entries (all, or one folder subtree) from this PC.
+/// Tests the TCP port of the entries (all, or one folder subtree), from this PC
+/// or from the server, as their sessions would be opened.
 pub fn probe_entries(ui: &AppWindow, folder: Option<String>) {
-    let targets: Vec<(String, String, u16)> = with(|s| {
+    let targets: Vec<Entry> = with(|s| {
         s.tree
             .entries
             .iter()
             .filter(|e| testable(e) && folder.as_ref().is_none_or(|f| in_folder(&s.tree, e, f)))
-            .map(|e| (e.id.clone(), e.host.clone(), e.port))
+            .cloned()
             .collect()
     });
-    if targets.is_empty() {
+    let source_at_start = source();
+    let Some(src) = source_at_start.clone().filter(|_| !targets.is_empty()) else {
         if ui.get_dialog() == "availability" {
             ui.set_busy(false);
             fill_availability(ui);
         }
         return;
-    }
-    let source_at_start = source();
+    };
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let results = probe::many(targets, Duration::from_secs(3));
+        let results = reach::check_all(&*src, &targets, Duration::from_secs(3));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             let same_source = with(|s| match (&source_at_start, &s.source) {
@@ -158,6 +160,7 @@ fn fill_availability(ui: &AppWindow) {
                     endpoint: format!("{}:{}", e.host, e.port).into(),
                     status: status_of(s, &e.id),
                     detail: match p {
+                        Some(p) if p.ok && p.relayed => format!("répond au serveur Relay en {} ms ({})", p.millis, p.address),
                         Some(p) if p.ok => format!("répond en {} ms ({})", p.millis, p.address),
                         Some(p) => p.error.clone(),
                         None => "pas encore testé".into(),
@@ -171,13 +174,14 @@ fn fill_availability(ui: &AppWindow) {
 }
 
 fn describe(p: &Probe, host: &str, port: u16) -> String {
+    let from = if p.relayed { "le serveur Relay" } else { "ce poste" };
     if p.ok {
         format!(
-            "✅ Le port {port} de {host} répond depuis ce poste en {} ms (adresse {}).",
+            "✅ Le port {port} de {host} répond depuis {from} en {} ms (adresse {}).",
             p.millis, p.address
         )
     } else {
-        format!("❌ Le port {port} de {host} ne répond pas depuis ce poste : {}.", p.error)
+        format!("❌ Le port {port} de {host} ne répond pas depuis {from} : {}.", p.error)
     }
 }
 
@@ -334,11 +338,12 @@ pub fn act(ui: &AppWindow, id: &str) {
             ui.set_test_text("".into());
             ui.set_dialog_error("".into());
             ui.set_dialog("test".into());
-            let (host, port, eid) = (e.host.clone(), e.port, e.id.clone());
+            let Some(src) = source() else { return };
+            let (entry, eid) = (e.clone(), e.id.clone());
             bg(
                 ui,
-                &format!("Test de {host}:{port}…"),
-                move || Ok(probe::tcp(&host, port, Duration::from_secs(5))),
+                &format!("Test de {}:{}…", e.host, e.port),
+                move || Ok(reach::check(&*src, &entry, Duration::from_secs(5))),
                 move |ui, r| {
                     if let Ok(p) = r {
                         ui.set_test_text(describe(&p, &e.host, e.port).into());
@@ -876,6 +881,7 @@ fn submit_quick(ui: &AppWindow) {
                     port: launched.port,
                     password: password.unwrap_or_default(),
                     opts: relay_desktop_core::conn::VncOptions::from_settings(&launched.settings),
+                    router: router_of(&launched),
                 };
                 open_pve(ui, &launched, target);
             }

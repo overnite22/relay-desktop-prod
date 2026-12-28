@@ -1,5 +1,5 @@
 // Outils réseau et Wake-on-LAN (logique : app/src/nettools.rs).
-import { Button, CheckBox, LineEdit, ListView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
 import { Tone, Labeled, Hint } from "tones.slint";
 
 // Ligne de résultat ; status : 0 neutre, 1 bon, 2 mauvais, 3 à surveiller.
@@ -33,6 +33,8 @@ export global NetTools {
     in-out property <string> e-mac;
     in-out property <string> e-broadcast;
     in-out property <bool> e-before-open;
+    // 0 comme la source, 1 automatique, 2 toujours par Relay, 3 jamais.
+    in-out property <int> e-route;
     // "open", "start", "stop", "tool", "copy", "wake", "wake-open", "open-now", "cancel-wait", "close".
     callback act(string);
 }
@@ -191,7 +193,10 @@ export component WakeWaitView inherits VerticalLayout {
 
 // Section « Réseau » de l'éditeur d'entrée.
 export component WakeSettings inherits VerticalLayout {
+    in property <bool> server-mode;
     spacing: 10px;
+    if root.server-mode: Labeled { label: "Connexion"; ComboBox { model: ["Comme la source (Options)", "Automatique : par le serveur Relay hors de son réseau", "Toujours par le serveur Relay", "Toujours en direct"]; current-index <=> NetTools.e-route; } }
+    if root.server-mode: Hint { text: "En automatique, sur le réseau du serveur la session s'ouvre en direct ; ailleurs elle passe par le serveur, sans VPN."; }
     HorizontalLayout {
         spacing: 10px;
         Labeled { label: "Adresse MAC (Wake-on-LAN)"; horizontal-stretch: 1; LineEdit { text <=> NetTools.e-mac; placeholder-text: "ex. AA:BB:CC:DD:EE:FF"; } }

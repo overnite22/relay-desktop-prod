@@ -9,6 +9,20 @@ pub struct Probe {
     pub millis: u128,
     pub address: String,
     pub error: String,
+    /// Answered (or not) to the Relay server, not to this computer.
+    pub relayed: bool,
+}
+
+impl Probe {
+    pub fn failed(error: &str) -> Probe {
+        Probe {
+            ok: false,
+            millis: 0,
+            address: String::new(),
+            error: error.into(),
+            relayed: false,
+        }
+    }
 }
 
 pub fn tcp(host: &str, port: u16, timeout: Duration) -> Probe {
@@ -16,12 +30,7 @@ pub fn tcp(host: &str, port: u16, timeout: Duration) -> Probe {
     let addrs = match (host, port).to_socket_addrs() {
         Ok(a) => a.collect::<Vec<_>>(),
         Err(e) => {
-            return Probe {
-                ok: false,
-                millis: 0,
-                address: String::new(),
-                error: format!("nom introuvable : {e}"),
-            }
+            return Probe::failed(&format!("nom introuvable : {e}"));
         }
     };
     let mut last = String::from("aucune adresse");
@@ -33,6 +42,7 @@ pub fn tcp(host: &str, port: u16, timeout: Duration) -> Probe {
                     millis: start.elapsed().as_millis(),
                     address: addr.ip().to_string(),
                     error: String::new(),
+                    relayed: false,
                 }
             }
             Err(e) => {
@@ -49,16 +59,22 @@ pub fn tcp(host: &str, port: u16, timeout: Duration) -> Probe {
         millis: start.elapsed().as_millis(),
         address: String::new(),
         error: last,
+        relayed: false,
     }
 }
 
 /// Probes many `(id, host, port)` targets in parallel (bounded).
 pub fn many(targets: Vec<(String, String, u16)>, timeout: Duration) -> Vec<(String, Probe)> {
-    let chunk = targets.len().div_ceil(16).max(1);
+    parallel(&targets, |(id, h, p)| (id.clone(), tcp(h, *p, timeout)))
+}
+
+/// Runs `f` on every item, on 16 threads at most.
+pub(crate) fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let f = &f;
     std::thread::scope(|s| {
-        let handles: Vec<_> = targets
-            .chunks(chunk)
-            .map(|part| s.spawn(move || part.iter().map(|(id, h, p)| (id.clone(), tcp(h, *p, timeout))).collect::<Vec<_>>()))
+        let handles: Vec<_> = items
+            .chunks(items.len().div_ceil(16).max(1))
+            .map(|part| s.spawn(move || part.iter().map(f).collect::<Vec<_>>()))
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     })

@@ -174,9 +174,13 @@ pub enum Target {
         port: u16,
         password: zeroize::Zeroizing<String>,
         opts: VncOptions,
+        /// Way to the machine, when it may go through the Relay server.
+        router: Option<relay_desktop_core::route::Router>,
     },
 }
 
+/// `event` receives the state of the session, then "relayed" when the Relay
+/// server carries it.
 pub fn spawn(target: Target, event: impl Fn(&'static str, String) + Send + 'static) -> Console {
     let frame = Arc::new(Mutex::new(Frame::default()));
     let f = frame.clone();
@@ -201,7 +205,7 @@ async fn run(
     target: Target,
     frame: Arc<Mutex<Frame>>,
     input: mpsc::UnboundedReceiver<X11Event>,
-    event: &(impl Fn(&'static str, String) + Send),
+    event: &impl Fn(&'static str, String),
 ) -> Result<(), String> {
     let ticket = match target {
         Target::Relay(t) => t,
@@ -210,7 +214,22 @@ async fn run(
             port,
             password,
             opts,
+            router,
         } => {
+            if let Some(r) = router {
+                use relay_desktop_core::route::{Stream, Way};
+                let (stream, way) = r.connect(&host, port).await?;
+                let connected = |state: &'static str, note: String| {
+                    event(state, note);
+                    if state == "connected" && way == Way::Relay {
+                        event("relayed", String::new());
+                    }
+                };
+                return match stream {
+                    Stream::Direct(s) => rfb(s, password, opts, frame, input, &connected).await,
+                    Stream::Relay(s) => rfb(s, password, opts, frame, input, &connected).await,
+                };
+            }
             let tcp = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 tokio::net::TcpStream::connect((host.as_str(), port)),
@@ -276,7 +295,7 @@ async fn rfb<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sy
     opts: VncOptions,
     frame: Arc<Mutex<Frame>>,
     mut input: mpsc::UnboundedReceiver<X11Event>,
-    event: &(impl Fn(&'static str, String) + Send),
+    event: &impl Fn(&'static str, String),
 ) -> Result<(), String> {
     let layout = opts.pixels();
     let mut format = PixelFormat::rgba();

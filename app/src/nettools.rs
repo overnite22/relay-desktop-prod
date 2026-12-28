@@ -2,11 +2,11 @@
 //! attente du port avant l'ouverture (dialogue « wake »), réglages de l'entrée.
 //! Logique dans `relay_desktop_core::{nettools, wake, tlscert}`.
 
-use crate::{close_dialog, launch, source, with, AppWindow, NetRow, NetTools, PingBar, Sel, State};
+use crate::{close_dialog, launch, rt, source, with, AppWindow, NetRow, NetTools, PingBar, Sel, State};
 use relay_desktop_core::nettools::{self as net, Outcome, PingStats, PortState};
 use relay_desktop_core::organize::{set, text};
 use relay_desktop_core::wake::{self, Wake};
-use relay_desktop_core::{probe, tlscert, Entry, Kind};
+use relay_desktop_core::{probe, reach, route, tlscert, DataSource, Entry, Kind};
 use serde_json::{Map, Value};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -564,10 +564,11 @@ fn wake_selection(ui: &AppWindow) {
         ui.set_status("Réveil : indiquez l'adresse MAC dans l'entrée (section « Réseau »).".into());
         return;
     }
+    let Some(src) = source() else { return };
     ui.set_status("Envoi du paquet de réveil…".into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let results: Vec<(String, Result<usize, String>)> = list.iter().map(|e| (e.name.clone(), send(e))).collect();
+        let results: Vec<(String, Result<(), String>)> = list.iter().map(|e| (e.name.clone(), send(&*src, e))).collect();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             let failed = results.iter().find_map(|(n, r)| r.as_ref().err().map(|e| format!("{n} : {e}")));
@@ -583,11 +584,9 @@ fn wake_selection(ui: &AppWindow) {
     });
 }
 
-fn send(e: &Entry) -> Result<usize, String> {
-    let w = Wake::from_settings(&e.settings);
-    let mac = w.mac.ok_or("adresse MAC absente")?;
+fn send(src: &dyn DataSource, e: &Entry) -> Result<(), String> {
     let host = net::entry_target(e).map(|t| t.0).unwrap_or_default();
-    wake::wake(mac, w.broadcast, &host)
+    reach::wake(src, e, &host)
 }
 
 /// Avant l'ouverture : vrai si la session attend le réveil de sa machine
@@ -604,6 +603,7 @@ fn wait_and_open(ui: &AppWindow, e: &Entry, external: bool) -> bool {
     let Some((host, port)) = net::entry_target(e).filter(|_| e.kind != Kind::Pve) else {
         return false;
     };
+    let Some(src) = source() else { return false };
     if state(|n| n.jobs.iter().any(|j| j.entry.id == e.id && !j.failed)) {
         show_waiting(ui, true);
         return true;
@@ -626,20 +626,22 @@ fn wait_and_open(ui: &AppWindow, e: &Entry, external: bool) -> bool {
     ui.set_status(format!("Vérification de {}…", e.name).into());
     let (weak, entry) = (ui.as_weak(), e.clone());
     std::thread::spawn(move || {
-        let ready = probe::tcp(&host, port, Duration::from_secs(2)).ok;
-        let r = if ready {
+        let ready = || match src.router(&entry) {
+            // Le serveur ne teste que les ports de session : page ouverte puis refermée.
+            Some(r) if entry.kind == Kind::Web => rt().block_on(r.connect(&host, port)).is_ok(),
+            None if entry.kind == Kind::Web => probe::tcp(&host, port, Duration::from_secs(2)).ok,
+            _ => reach::check(&*src, &entry, Duration::from_secs(2)).ok,
+        };
+        let r = if ready() {
             Ok(())
         } else {
-            let w = Wake::from_settings(&entry.settings);
             wake::wait_port(
                 &host,
                 port,
                 wake::BOOT_LIMIT,
                 &flag,
-                || {
-                    w.mac
-                        .map_or(Err("adresse MAC absente".into()), |m| wake::wake(m, w.broadcast, &host).map(|_| ()))
-                },
+                ready,
+                || reach::wake(&*src, &entry, &host),
                 |t| {
                     let (weak, id) = (weak.clone(), entry.id.clone());
                     let line = format!("{} : réveil envoyé, attente du port {port} ({} s)", entry.name, t.as_secs());
@@ -725,6 +727,7 @@ pub fn load_entry(ui: &AppWindow, settings: &Map<String, Value>) {
     g.set_e_mac(text(settings, "mac").into());
     g.set_e_broadcast(text(settings, "wolBroadcast").into());
     g.set_e_before_open(Wake::from_settings(settings).before_open);
+    g.set_e_route(route::Mode::from_key(text(settings, route::SETTING)).map_or(0, |m| crate::connopts::route_index(m) + 1));
 }
 
 /// Valeurs brutes : vérifiées avec le reste de l'entrée (`organize::normalize`).
@@ -734,4 +737,6 @@ pub fn store_entry(ui: &AppWindow, settings: &mut Map<String, Value>) {
     set(settings, "wakeBeforeOpen", Value::Bool(g.get_e_before_open() && !mac.is_empty()));
     set(settings, "mac", mac.into());
     set(settings, "wolBroadcast", g.get_e_broadcast().trim().into());
+    let mode = crate::connopts::ROUTES.get((g.get_e_route() - 1).max(-1) as usize);
+    set(settings, route::SETTING, mode.map_or("", |m| m.key()).into());
 }

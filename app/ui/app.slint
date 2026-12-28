@@ -889,6 +889,8 @@ export component AppWindow inherits Window {
     in-out property <string> o-rdp-width;
     in-out property <string> o-rdp-height;
     in-out property <int> o-web-open;
+    // Connexions par le serveur Relay : 0 automatique, 1 toujours, 2 jamais.
+    in-out property <int> o-route;
     // Web page settings of the entry.
     in-out property <int> ew-open;
     in-out property <bool> ew-auto;
@@ -2804,7 +2806,11 @@ export component AppWindow inherits Window {
             if root.o-rdp-res == 1: FormRow { label: "Largeur"; horizontal-stretch: 1; LineEdit { min-width: 64px; text <=> root.o-rdp-width; input-type: number; placeholder-text: "1920"; } }
             if root.o-rdp-res == 1: FormRow { label: "Hauteur"; horizontal-stretch: 1; LineEdit { min-width: 64px; text <=> root.o-rdp-height; input-type: number; placeholder-text: "1080"; } }
         }
-        FormRow { label: "Pages web (par défaut)"; ComboBox { model: ["Dans un onglet de Relay (WebView2)", "Dans le navigateur"]; current-index <=> root.o-web-open; } }
+        HorizontalLayout {
+            spacing: 10px;
+            FormRow { label: "Pages web (par défaut)"; horizontal-stretch: 1; ComboBox { min-width: 100px; model: ["Dans un onglet de Relay", "Dans le navigateur"]; current-index <=> root.o-web-open; } }
+            if root.server-mode: FormRow { label: "Connexions de cette source"; horizontal-stretch: 1; ComboBox { min-width: 100px; model: ["Automatique", "Par le serveur Relay", "En direct"]; current-index <=> root.o-route; } }
+        }
     }
     if root.dialog == "entry": Dialog {
         autofocus: false;
@@ -2825,7 +2831,7 @@ export component AppWindow inherits Window {
             Button { text: "Réseau"; primary: root.e-section == 4; clicked => { root.e-section = 4; } }
         }
         if root.e-section == 3 && root.e-kind == 1: TunnelForm { }
-        if root.e-section == 4: WakeSettings { }
+        if root.e-section == 4: WakeSettings { server-mode: root.server-mode && root.e-kind <= 3; }
         if root.e-section == 2: VerticalLayout {
             spacing: 10px;
             HorizontalLayout {

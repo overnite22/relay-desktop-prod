@@ -17,6 +17,8 @@ pub struct ServerSource {
     user: String,
     /// Functions announced by `/api/me` (empty on older servers).
     features: Vec<String>,
+    hub: std::sync::Arc<crate::route::Hub>,
+    route: std::sync::Mutex<crate::route::Mode>,
 }
 
 #[derive(serde::Deserialize)]
@@ -48,6 +50,8 @@ impl ServerSource {
             agent,
             user: String::new(),
             features: Vec::new(),
+            hub: std::sync::Arc::new(crate::route::Hub::new(server, token)),
+            route: Default::default(),
         };
         #[derive(serde::Deserialize)]
         struct Me {
@@ -156,7 +160,61 @@ impl ServerSource {
     }
 }
 
+/// Result of a port test made by the server.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteProbe {
+    #[serde(default)]
+    ip: String,
+    status: String,
+    duration_ms: u64,
+}
+
+impl From<RemoteProbe> for crate::probe::Probe {
+    fn from(p: RemoteProbe) -> Self {
+        let ok = p.status == "reachable";
+        crate::probe::Probe {
+            ok,
+            millis: p.duration_ms.into(),
+            address: p.ip,
+            error: if ok {
+                String::new()
+            } else {
+                crate::route::status_text(&p.status).into()
+            },
+            relayed: true,
+        }
+    }
+}
+
 impl DataSource for ServerSource {
+    fn router(&self, entry: &Entry) -> Option<crate::route::Router> {
+        if !self.has_feature(crate::route::FEATURE) {
+            return None;
+        }
+        let mode = *self.route.lock().unwrap_or_else(|e| e.into_inner());
+        crate::route::Router::new(self.hub.clone(), entry, mode)
+    }
+
+    fn set_route(&self, mode: crate::route::Mode) {
+        *self.route.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    fn remote_probe(&self, id: &str) -> Result<crate::probe::Probe> {
+        let path = format!("/api/entries/{}/test-connection", seg(id));
+        self.call::<RemoteProbe>("POST", &path, None::<&()>).map(Into::into)
+    }
+
+    fn remote_probes(&self) -> Result<std::collections::HashMap<String, crate::probe::Probe>> {
+        let all: std::collections::HashMap<String, RemoteProbe> = self.call("GET", "/api/connection-status", None::<&()>)?;
+        Ok(all.into_iter().map(|(k, v)| (k, v.into())).collect())
+    }
+
+    fn remote_wake(&self, id: &str) -> Result<()> {
+        self.send("POST", &format!("/api/entries/{}/wake", seg(id)), None::<&()>)
+            .map(|_| ())
+    }
+
     fn pve_console(&self, id: &str) -> Result<PveConsole> {
         #[derive(serde::Deserialize)]
         struct Ticket {

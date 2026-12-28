@@ -10,6 +10,9 @@ pub struct SourceCfg {
     pub name: String,
     #[serde(flatten)]
     pub kind: SourceKind,
+    /// Connections through the server (`route::Mode`; None = automatic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +85,12 @@ pub fn dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("Relay")
+}
+
+impl SourceCfg {
+    pub fn route(&self) -> relay_desktop_core::route::Mode {
+        relay_desktop_core::route::Mode::from_key(self.route.as_deref().unwrap_or("")).unwrap_or_default()
+    }
 }
 
 impl Default for Settings {
