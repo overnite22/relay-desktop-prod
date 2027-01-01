@@ -490,15 +490,11 @@ mod tunnel_tests {
             let mut frame = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 0];
             frame.extend_from_slice(&[11, 22, 33, 0].repeat(4));
             ws.send(Message::Binary(frame.into())).await.unwrap();
-            loop {
+            // RFB is a stream: the key may share its frame with a refresh request.
+            let mut got = Vec::new();
+            while !got.windows(8).any(|w| w == [4, 1, 0, 0, 0, 0, 0, 97]) {
                 match ws.next().await {
-                    Some(Ok(m)) => {
-                        let b = m.into_data();
-                        if b.first() == Some(&4) {
-                            assert!(b.starts_with(&[4, 1, 0, 0, 0, 0, 0, 97]));
-                            break;
-                        }
-                    }
+                    Some(Ok(m)) => got.extend_from_slice(&m.into_data()),
                     _ => panic!("input missing"),
                 }
             }

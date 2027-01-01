@@ -271,13 +271,23 @@ fn item(dir: &str, name: String, a: &FileAttributes) -> Item {
 }
 
 impl Remote {
-    /// Starts the SFTP protocol on an opened `sftp` subsystem stream.
-    pub async fn start<S>(stream: S) -> Result<Self, String>
+    /// Starts the SFTP protocol on an opened `sftp` subsystem stream; `patience`:
+    /// seconds to wait for an answer.
+    pub async fn start<S>(stream: S, patience: u64) -> Result<Self, String>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let sftp = SftpSession::new(stream).await.map_err(msg)?;
-        sftp.set_timeout(30);
+        let sftp = SftpSession::new_with_config(
+            stream,
+            russh_sftp::client::Config {
+                // 2 MiB on the way: enough for a distant machine.
+                max_concurrent_writes: 64,
+                request_timeout_secs: patience,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(msg)?;
         Ok(Self { sftp })
     }
 

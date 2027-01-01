@@ -1892,6 +1892,16 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_dark_mode(with(|s| s.settings.theme.as_deref() != Some("light")));
     ui.set_status("Prêt".into());
+    let weak = ui.as_weak();
+    relay_desktop_core::route::on_cut(move |name, cut| {
+        use relay_desktop_core::route::Cut;
+        let text = match cut {
+            Cut::Lost => format!("{name} : réseau coupé, reprise en cours…"),
+            Cut::Resumed => format!("{name} : session reprise"),
+            Cut::Over => format!("{name} : session perdue, le serveur Relay est resté injoignable"),
+        };
+        let _ = weak.upgrade_in_event_loop(move |ui| ui.set_status(text.into()));
+    });
 
     let w = ui.as_weak();
     let h = move |f: fn(&AppWindow)| {

@@ -193,7 +193,7 @@ impl DataSource for ServerSource {
             return None;
         }
         let mode = *self.route.lock().unwrap_or_else(|e| e.into_inner());
-        crate::route::Router::new(self.hub.clone(), entry, mode)
+        crate::route::Router::new(self.hub.clone(), entry, mode, self.has_feature(crate::route::QUICK))
     }
 
     fn set_route(&self, mode: crate::route::Mode) {

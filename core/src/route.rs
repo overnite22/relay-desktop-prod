@@ -2,6 +2,9 @@
 //! this computer, or through the server when the machine is on its network
 //! only (`GET /api/entries/{id}/relay`, raw TCP bytes in a WebSocket).
 //!
+//! The connection outlives a cut of the WebSocket (other network, proxy
+//! restarted): see `carry`.
+//!
 //! Nothing is installed and the rest of the computer keeps its network: only
 //! the connections opened here go through the server, which accepts the host
 //! and port of the entry and nothing else.
@@ -23,6 +26,8 @@ use zeroize::Zeroizing;
 pub const SETTING: &str = "relayRoute";
 /// Function announced by the server in `/api/me`.
 pub const FEATURE: &str = "relay";
+/// Same, for an address typed by hand (quick connection).
+pub const QUICK: &str = "relay-quick";
 
 const DIRECT_TIME: Duration = Duration::from_secs(4);
 const RELAY_TIME: Duration = Duration::from_secs(15);
@@ -87,7 +92,9 @@ impl Hub {
 #[derive(Clone)]
 pub struct Router {
     hub: Arc<Hub>,
-    entry: String,
+    /// Path of its WebSocket on the server, with a query for a quick connection.
+    path: String,
+    name: String,
     mode: Mode,
 }
 
@@ -95,13 +102,18 @@ pub struct Router {
 enum Refusal {
     /// The server does not reach the machine: it may still be reached directly.
     Unreachable(String),
+    /// The server itself was not reached, or not for now.
+    Lost(String),
+    /// The connection to resume is over.
+    Gone,
     Other(String),
 }
 
 impl Refusal {
     fn text(self) -> String {
         match self {
-            Refusal::Unreachable(s) | Refusal::Other(s) => s,
+            Refusal::Unreachable(s) | Refusal::Lost(s) | Refusal::Other(s) => s,
+            Refusal::Gone => "connexion terminée".into(),
         }
     }
 }
@@ -153,21 +165,29 @@ fn order(server: &[IpAddr], target: &[IpAddr]) -> [Way; 2] {
 
 impl Router {
     /// `None` when the entry never goes through the server.
-    pub fn new(hub: Arc<Hub>, entry: &Entry, source: Mode) -> Option<Router> {
+    pub fn new(hub: Arc<Hub>, entry: &Entry, source: Mode, quick: bool) -> Option<Router> {
         let mode = Mode::of_entry(entry).unwrap_or(source);
         let gateway = entry.kind == Kind::Rdp && !entry.settings.get("gatewayUsage").and_then(|v| v.as_str()).unwrap_or("").is_empty();
-        if mode == Mode::Never || gateway || entry.id.is_empty() || entry.kind == Kind::Pve {
+        if mode == Mode::Never || gateway || entry.kind == Kind::Pve || (entry.id.is_empty() && !quick) {
             return None;
         }
+        let path = if entry.id.is_empty() {
+            let (host, port) = crate::nettools::entry_target(entry)?;
+            let host: String = url::form_urlencoded::byte_serialize(host.as_bytes()).collect();
+            format!("/api/relay?kind={}&host={host}&port={port}", entry.kind.as_str())
+        } else {
+            format!("/api/entries/{}/relay", crate::server::seg(&entry.id))
+        };
         Some(Router {
             hub,
-            entry: entry.id.clone(),
+            path,
+            name: entry.name.clone(),
             mode,
         })
     }
 
     fn key(&self) -> String {
-        format!("{}|{}", self.hub.base, self.entry)
+        format!("{}{}", self.hub.base, self.path)
     }
 
     /// Ways to try, in order. Resolves names: not for the interface thread.
@@ -222,15 +242,31 @@ impl Router {
     }
 
     async fn relay(&self, port: Option<u16>) -> Result<DuplexStream, Refusal> {
+        let query = port.map(|p| format!("port={p}")).unwrap_or_default();
+        let (ws, hello) = self.dial(&query).await?;
+        let (local, far) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(carry(self.clone(), ws, hello, far));
+        Ok(local)
+    }
+
+    /// Opens a WebSocket; without a greeting the server is a 0.4.0, unable to
+    /// resume a connection.
+    async fn dial(&self, query: &str) -> Result<(Ws, Option<Hello>), Refusal> {
         let other = |s: &str| Refusal::Other(s.to_owned());
         let base = match self.hub.base.split_once("://") {
             Some(("https", rest)) => format!("wss://{rest}"),
             Some(("http", rest)) => format!("ws://{rest}"),
             _ => return Err(other("adresse du serveur invalide")),
         };
-        let mut url = format!("{base}/api/entries/{}/relay", crate::server::seg(&self.entry));
-        if let Some(p) = port {
-            url.push_str(&format!("?port={p}"));
+        let mut url = format!("{base}{}", self.path);
+        if !query.is_empty() {
+            // The last `port` would not win on the server: a quick connection
+            // keeps only the one asked for.
+            if let (Some(i), true) = (url.rfind("&port="), query.starts_with("port=")) {
+                url.truncate(i);
+            }
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(query);
         }
         let mut req = url.into_client_request().map_err(|_| other("adresse du serveur invalide"))?;
         let headers = req.headers_mut();
@@ -240,8 +276,24 @@ impl Router {
                 .parse()
                 .map_err(|_| other("jeton invalide"))?,
         );
-        headers.insert("Sec-WebSocket-Protocol", tungstenite::http::HeaderValue::from_static("relay-tcp"));
-        let ws = match tokio::time::timeout(RELAY_TIME, tokio_tungstenite::connect_async(req)).await {
+        headers.insert(
+            "Sec-WebSocket-Protocol",
+            tungstenite::http::HeaderValue::from_static("relay-tcp.2, relay-tcp"),
+        );
+        let dial = async {
+            let (mut ws, resp) = tokio_tungstenite::connect_async(req).await?;
+            let v2 = resp.headers().get("sec-websocket-protocol").is_some_and(|p| p == "relay-tcp.2");
+            let hello = match v2 {
+                true => match ws.next().await {
+                    Some(Ok(Message::Text(t))) => serde_json::from_str(t.as_str()).ok(),
+                    Some(Err(e)) => return Err(e),
+                    _ => return Err(tungstenite::Error::ConnectionClosed),
+                },
+                false => None,
+            };
+            Ok((ws, hello))
+        };
+        let (ws, hello) = match tokio::time::timeout(RELAY_TIME, dial).await {
             Err(_) => return Err(other("le serveur ne répond pas")),
             Ok(Err(tungstenite::Error::Http(r))) => {
                 return Err(refusal(
@@ -250,17 +302,15 @@ impl Router {
                 ))
             }
             // The text of other errors may hold the address asked for: not the token.
-            Ok(Err(e)) => return Err(Refusal::Other(format!("tunnel refusé : {e}"))),
-            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => return Err(Refusal::Lost(format!("tunnel refusé : {e}"))),
+            Ok(Ok(x)) => x,
         };
         if let tokio_tungstenite::MaybeTlsStream::Plain(t) = ws.get_ref() {
             let _ = t.set_nodelay(true);
         } else if let tokio_tungstenite::MaybeTlsStream::Rustls(t) = ws.get_ref() {
             let _ = t.get_ref().0.set_nodelay(true);
         }
-        let (local, far) = tokio::io::duplex(256 * 1024);
-        tokio::spawn(pump(ws, far));
-        Ok(local)
+        Ok((ws, hello))
     }
 }
 
@@ -281,6 +331,9 @@ fn refusal(status: u16, reason: Option<&str>) -> Refusal {
         401 => Refusal::Other("cet appareil n'est plus autorisé sur le serveur".into()),
         403 => Refusal::Other("adresse ou port non autorisé par le serveur".into()),
         404 => Refusal::Other("entrée inconnue du serveur, ou serveur trop ancien".into()),
+        410 => Refusal::Gone,
+        // Busy, or answered by a proxy while the server restarts.
+        409 | 500..=599 => Refusal::Lost(format!("réponse {status} du serveur")),
         429 => Refusal::Other("trop de connexions par le serveur".into()),
         s => Refusal::Other(format!("réponse {s} du serveur")),
     }
@@ -300,42 +353,292 @@ async fn direct(host: &str, port: u16) -> Result<TcpStream, String> {
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
-/// Copies both ways until one side ends; what was received is delivered first.
-async fn pump(ws: Ws, far: DuplexStream) {
-    let (mut sink, mut source) = ws.split();
+/// Time the server keeps a cut connection, in seconds (`Hello::hold` decides).
+pub(crate) const HOLD: u64 = 120;
+
+/// First message of the server (protocol `relay-tcp.2`).
+#[derive(serde::Deserialize)]
+struct Hello {
+    id: String,
+    /// Bytes of this side already given to the machine.
+    received: u64,
+    /// Time left to resume a cut connection, and period of the pings (seconds).
+    hold: u64,
+    ping: u64,
+}
+
+/// Cut of a connection carried by the server, for the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// Cut: resumed as soon as the server answers.
+    Lost,
+    Resumed,
+    /// Not resumed in time.
+    Over,
+}
+
+type Observer = Box<dyn Fn(&str, Cut) + Send + Sync>;
+static OBSERVER: OnceLock<Observer> = OnceLock::new();
+
+/// Called with the name of the entry at each cut; once per program.
+pub fn on_cut(f: impl Fn(&str, Cut) + Send + Sync + 'static) {
+    let _ = OBSERVER.set(Box::new(f));
+}
+
+fn tell(name: &str, cut: Cut) {
+    if let Some(f) = OBSERVER.get() {
+        f(name, cut);
+    }
+}
+
+/// Bytes kept until the server confirms them.
+const WINDOW: usize = 1 << 20;
+const FRAME: usize = 32 * 1024;
+const ACK_BYTES: u64 = 64 * 1024;
+const ACK_TIME: Duration = Duration::from_millis(300);
+
+/// Both ways of a connection, kept across the WebSockets that carry it.
+#[derive(Default)]
+struct Flow {
+    /// Bytes for the machine from `base`, not confirmed.
+    out: std::collections::VecDeque<u8>,
+    base: u64,
+    sent: u64,
+    /// The local side closed.
+    fin: bool,
+    /// Bytes given to the local side, and those the server knows of.
+    received: u64,
+    confirmed: u64,
+}
+
+impl Flow {
+    /// Forgets the bytes received by the server; false: impossible count.
+    fn confirm(&mut self, n: u64) -> bool {
+        if n < self.base || n > self.sent {
+            return false;
+        }
+        self.out.drain(..(n - self.base) as usize);
+        self.base = n;
+        true
+    }
+
+    fn next(&mut self) -> Option<Vec<u8>> {
+        let from = (self.sent - self.base) as usize;
+        let n = (self.out.len() - from).min(FRAME);
+        if n == 0 {
+            return None;
+        }
+        self.sent += n as u64;
+        Some(self.out.range(from..from + n).copied().collect())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// One side ended the connection.
+    Over,
+    /// The WebSocket broke.
+    Broken,
+}
+
+/// Carries a connection until one side ends it. When the WebSocket breaks, a
+/// new one resumes it: the server keeps the machine connected meanwhile, and
+/// each side sends again what the other has not received.
+async fn carry(router: Router, ws: Ws, hello: Option<Hello>, far: DuplexStream) {
     let (mut rd, mut wr) = tokio::io::split(far);
-    let up = async {
-        let mut buf = vec![0; 32 * 1024];
+    let mut flow = Flow::default();
+    let mut ws = ws;
+    loop {
+        let end = one(ws, hello.as_ref().map(|h| h.ping), &mut flow, &mut rd, &mut wr).await;
+        let (End::Broken, Some(h)) = (end, &hello) else { break };
+        tell(&router.name, Cut::Lost);
+        match resume(&router, h, &mut flow).await {
+            Some(w) => ws = w,
+            None => {
+                tell(&router.name, Cut::Over);
+                break;
+            }
+        }
+        tell(&router.name, Cut::Resumed);
+    }
+    let _ = wr.shutdown().await;
+}
+
+async fn resume(router: &Router, h: &Hello, flow: &mut Flow) -> Option<Ws> {
+    let limit = Instant::now() + Duration::from_secs(h.hold);
+    let mut pause = Duration::from_millis(300);
+    while Instant::now() < limit {
+        match router.dial(&format!("resume={}&received={}", h.id, flow.received)).await {
+            Ok((ws, Some(back))) => {
+                if !flow.confirm(back.received) {
+                    return None;
+                }
+                flow.sent = flow.base;
+                flow.confirmed = flow.received;
+                return Some(ws);
+            }
+            Err(Refusal::Lost(_)) => {}
+            // No answer in time (`Other`) is worth another try too.
+            Err(Refusal::Other(s)) if s.contains("ne répond pas") => {}
+            _ => return None,
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(3));
+    }
+    None
+}
+
+/// One WebSocket. `ping` is the period of the signals of the server
+/// (protocol 2); without it nothing is confirmed.
+async fn one(ws: Ws, ping: Option<u64>, flow: &mut Flow, rd: &mut (impl AsyncRead + Unpin), wr: &mut (impl AsyncWrite + Unpin)) -> End {
+    use tokio::sync::Notify;
+    let v2 = ping.is_some();
+    let (mut sink, mut source) = ws.split();
+    let flow = Mutex::new(flow);
+    let lock = || flow.lock().unwrap_or_else(|e| e.into_inner());
+    // Something to send; room for more.
+    let (wake, room) = (Notify::new(), Notify::new());
+    let seen = Mutex::new(Instant::now());
+
+    let read = async {
+        let mut buf = vec![0; FRAME];
         loop {
-            match rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if sink.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
-                        return;
+            while lock().out.len() >= WINDOW {
+                room.notified().await;
+            }
+            if lock().fin {
+                return std::future::pending::<End>().await;
+            }
+            // Nothing is lost when this future is dropped: see `read`.
+            let n = rd.read(&mut buf).await.unwrap_or(0);
+            {
+                let mut f = lock();
+                f.out.extend(&buf[..n]);
+                f.fin = n == 0;
+            }
+            wake.notify_one();
+        }
+    };
+    let send = async {
+        let mut due = None::<Instant>;
+        loop {
+            let next = {
+                let mut f = lock();
+                let late = f.received - f.confirmed;
+                if v2 && late > 0 && (late >= ACK_BYTES || due.is_some_and(|d| d <= Instant::now())) {
+                    f.confirmed = f.received;
+                    due = None;
+                    Some(Message::Text(format!("a{}", f.received).into()))
+                } else {
+                    if v2 && late > 0 && due.is_none() {
+                        due = Some(Instant::now() + ACK_TIME);
                     }
+                    f.next().map(|b| Message::Binary(b.into()))
+                }
+            };
+            match next {
+                Some(m) => {
+                    if sink.send(m).await.is_err() {
+                        return End::Broken;
+                    }
+                    if !v2 {
+                        let mut f = lock();
+                        let sent = f.sent;
+                        f.confirm(sent);
+                        drop(f);
+                        room.notify_one();
+                    }
+                }
+                None if lock().fin => {
+                    // Closing with the code 1000 ends the connection for good.
+                    let bye = tungstenite::protocol::CloseFrame {
+                        code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+                        reason: "".into(),
+                    };
+                    let _ = sink.send(Message::Close(Some(bye))).await;
+                    return End::Over;
+                }
+                None => {
+                    let wait = due.map_or(Duration::from_secs(3600), |d| d.saturating_duration_since(Instant::now()));
+                    let _ = tokio::time::timeout(wait, wake.notified()).await;
                 }
             }
         }
-        let _ = sink.close().await;
     };
-    let down = async {
+    let receive = async {
         while let Some(Ok(m)) = source.next().await {
+            *seen.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             match m {
                 Message::Binary(b) => {
-                    if wr.write_all(&b).await.is_err() {
-                        break;
+                    let mut left = &b[..];
+                    while !left.is_empty() {
+                        // Counted at once: this future may be dropped at the next wait.
+                        match wr.write(left).await {
+                            Ok(n) if n > 0 => {
+                                left = &left[n..];
+                                lock().received += n as u64;
+                                wake.notify_one();
+                            }
+                            _ => {
+                                lock().fin = true;
+                                wake.notify_one();
+                                return std::future::pending::<End>().await;
+                            }
+                        }
                     }
                 }
-                Message::Close(_) => break,
+                Message::Text(t) if v2 => {
+                    let n = t.as_str().strip_prefix('a').and_then(|n| n.parse().ok());
+                    if !n.is_some_and(|n| lock().confirm(n)) {
+                        return End::Over;
+                    }
+                    room.notify_one();
+                }
+                Message::Close(c) => {
+                    use tungstenite::protocol::frame::coding::CloseCode;
+                    return match c.map(|c| c.code) {
+                        Some(CloseCode::Normal | CloseCode::Policy) => End::Over,
+                        _ => End::Broken,
+                    };
+                }
                 // Pongs are queued by the library and leave with the next read.
                 _ => {}
             }
         }
-        let _ = wr.shutdown().await;
+        End::Broken
+    };
+    // A dead network says nothing: the pings of the server stop coming. The
+    // confirmations tell it sooner while the user types.
+    let watch = async {
+        let Some(ping) = ping.map(Duration::from_secs) else {
+            return std::future::pending::<End>().await;
+        };
+        let mut asked = None::<(u64, Instant)>;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1).min(ping)).await;
+            let quiet = seen.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+            let (base, waiting) = {
+                let f = lock();
+                (f.base, f.sent > f.base)
+            };
+            match asked {
+                Some((b, at)) if waiting && b == base => {
+                    if at.elapsed() > Duration::from_secs(8) && quiet > Duration::from_secs(8) {
+                        return End::Broken;
+                    }
+                }
+                _ => asked = waiting.then(|| (base, Instant::now())),
+            }
+            if quiet > ping * 2 + Duration::from_secs(5) {
+                return End::Broken;
+            }
+        }
     };
     tokio::select! {
-        _ = up => {}
-        _ = down => {}
+        e = read => e,
+        e = send => e,
+        e = receive => e,
+        e = watch => e,
     }
 }
 
@@ -680,20 +983,44 @@ mod tests {
     fn entry_choice() {
         let hub = Arc::new(Hub::new("https://relay.example.com/", "rlt_x"));
         let mut e = Entry::new(Kind::Rdp);
-        assert!(Router::new(hub.clone(), &e, Mode::Auto).is_none(), "quick connection");
+        assert!(Router::new(hub.clone(), &e, Mode::Auto, false).is_none(), "older server");
         e.id = "e1".into();
-        assert_eq!(Router::new(hub.clone(), &e, Mode::Always).unwrap().mode, Mode::Always);
-        assert!(Router::new(hub.clone(), &e, Mode::Never).is_none());
+        assert_eq!(Router::new(hub.clone(), &e, Mode::Always, false).unwrap().mode, Mode::Always);
+        assert!(Router::new(hub.clone(), &e, Mode::Never, false).is_none());
         e.settings.insert(SETTING.into(), "always".into());
-        assert_eq!(Router::new(hub.clone(), &e, Mode::Never).unwrap().mode, Mode::Always);
+        assert_eq!(Router::new(hub.clone(), &e, Mode::Never, false).unwrap().mode, Mode::Always);
         e.settings.insert(SETTING.into(), "never".into());
-        assert!(Router::new(hub.clone(), &e, Mode::Always).is_none());
+        assert!(Router::new(hub.clone(), &e, Mode::Always, false).is_none());
         e.settings.insert(SETTING.into(), "?".into());
         e.settings.insert("gatewayUsage".into(), "always".into());
-        assert!(Router::new(hub, &e, Mode::Auto).is_none(), "RD gateway");
+        assert!(Router::new(hub, &e, Mode::Auto, false).is_none(), "RD gateway");
         for m in [Mode::Auto, Mode::Always, Mode::Never] {
             assert_eq!(Mode::from_key(m.key()), Some(m));
         }
+    }
+
+    #[test]
+    fn quick_connections() {
+        let hub = Arc::new(Hub::new("https://relay.example.com", "rlt_x"));
+        let mut e = Entry::new(Kind::Ssh);
+        (e.host, e.port) = ("srv-lab-01".into(), 2222);
+        let r = Router::new(hub.clone(), &e, Mode::Auto, true).unwrap();
+        assert_eq!(r.path, "/api/relay?kind=ssh&host=srv-lab-01&port=2222");
+        let mut w = Entry::new(Kind::Web);
+        w.url = "https://[2001:db8::1]:8443/ui".into();
+        let r = Router::new(hub, &w, Mode::Auto, true).unwrap();
+        assert_eq!(r.path, "/api/relay?kind=web&host=2001%3Adb8%3A%3A1&port=8443");
+    }
+
+    #[test]
+    fn unconfirmed_bytes_are_kept() {
+        let mut f = Flow::default();
+        f.out.extend(0..100u8);
+        assert_eq!(f.next().unwrap().len(), 100);
+        assert!(f.next().is_none());
+        assert!(f.confirm(40) && !f.confirm(39) && !f.confirm(101));
+        f.sent = f.base;
+        assert_eq!(f.next().unwrap(), (40..100).collect::<Vec<u8>>());
     }
 
     #[test]

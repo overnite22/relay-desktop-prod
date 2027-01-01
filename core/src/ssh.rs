@@ -231,11 +231,6 @@ async fn open(p: &Params, changed: &mut Option<KeyChange>, forwards: crate::tunn
         check: check.clone(),
         forwards,
     };
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: (p.keepalive > 0).then(|| std::time::Duration::from_secs(p.keepalive.into())),
-        ..Default::default()
-    });
     let mut relayed = false;
     let stream = match &p.router {
         Some(r) => {
@@ -245,6 +240,18 @@ async fn open(p: &Params, changed: &mut Option<KeyChange>, forwards: crate::tunn
         }
         None => None,
     };
+    // Unanswered keepalives must not end a session the server still holds
+    // during a cut of the network.
+    let missed = match relayed {
+        true => crate::route::HOLD / u64::from(p.keepalive.max(1)) + 2,
+        false => 3,
+    };
+    let config = Arc::new(client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: (p.keepalive > 0).then(|| std::time::Duration::from_secs(p.keepalive.into())),
+        keepalive_max: missed as usize,
+        ..Default::default()
+    });
     let connect = async {
         match stream {
             Some(s) => client::connect_stream(config, s, handler).await,
@@ -626,7 +633,7 @@ async fn run(p: Params, mut rx: mpsc::UnboundedReceiver<Input>, events: impl Fn(
                 let _ = channel.window_change(c.into(), r.into(), 0, 0).await;
             }
             Some(Input::OpenSftp(reply)) => {
-                let _ = reply.send(open_sftp(&session).await);
+                let _ = reply.send(open_sftp(&session, relayed).await);
             }
             Some(Input::Close) | None => {
                 let _ = channel.close().await;
@@ -640,7 +647,7 @@ async fn run(p: Params, mut rx: mpsc::UnboundedReceiver<Input>, events: impl Fn(
 }
 
 /// `sftp` subsystem on a new channel of an authenticated connection.
-async fn open_sftp(session: &client::Handle<Client>) -> Result<crate::sftp::Remote, String> {
+async fn open_sftp(session: &client::Handle<Client>, relayed: bool) -> Result<crate::sftp::Remote, String> {
     let wait = std::time::Duration::from_secs(15);
     let mut channel = session
         .channel_open_session()
@@ -657,7 +664,8 @@ async fn open_sftp(session: &client::Handle<Client>) -> Result<crate::sftp::Remo
             Ok(Some(_)) => {}
         }
     }
-    crate::sftp::Remote::start(channel.into_stream()).await
+    let patience = if relayed { crate::route::HOLD + 30 } else { 30 };
+    crate::sftp::Remote::start(channel.into_stream(), patience).await
 }
 
 /// Outcome of a non-interactive command on one server.

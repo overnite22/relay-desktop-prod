@@ -1,5 +1,7 @@
 //! SFTP browser against an in-process SSH + SFTP server (russh, russh-sftp)
 //! serving a temporary folder as `/`.
+#[path = "support/net.rs"]
+mod net;
 #[path = "support/sftp_server.rs"]
 mod sftp_server;
 
@@ -13,6 +15,15 @@ use zeroize::Zeroizing;
 
 /// Terminal session to the test server, then its SFTP channel.
 fn connect(rt: &tokio::runtime::Runtime, port: u16, known: &Path) -> (tokio::sync::mpsc::UnboundedSender<Input>, Arc<Remote>) {
+    connect_by(rt, port, known, None)
+}
+
+fn connect_by(
+    rt: &tokio::runtime::Runtime,
+    port: u16,
+    known: &Path,
+    router: Option<relay_desktop_core::route::Router>,
+) -> (tokio::sync::mpsc::UnboundedSender<Input>, Arc<Remote>) {
     let (tx, rx) = mpsc::channel();
     let p = Params {
         host: "127.0.0.1".into(),
@@ -22,6 +33,7 @@ fn connect(rt: &tokio::runtime::Runtime, port: u16, known: &Path) -> (tokio::syn
         cols: 80,
         rows: 24,
         known_hosts: known.to_path_buf(),
+        router,
         ..Default::default()
     };
     let input = spawn(rt.handle(), p, move |e| {
@@ -108,4 +120,53 @@ fn browse_and_transfer() {
         r.close().await;
     });
     input.send(Input::Close).unwrap();
+}
+
+/// Large files through a real Relay server, 40 ms away and cut on the way
+/// (see `route.rs`).
+#[test]
+#[ignore]
+fn live_large_files() {
+    use relay_desktop_core::{route::Mode, DataSource, Entry, Kind, ServerSource};
+    let url = std::env::var("RELAY_TEST_URL").unwrap();
+    let token = std::env::var("RELAY_TEST_TOKEN").unwrap();
+    let net = Arc::new(net::Net::new(url.strip_prefix("http://").unwrap(), Duration::from_millis(20)));
+    let src = ServerSource::connect(&format!("http://127.0.0.1:{}", net.port), &token, "relay-sftp").unwrap();
+    src.set_route(Mode::Always);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let served = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let port = rt.block_on(sftp_server::serve(served.path().to_path_buf(), "127.0.0.1:0"));
+    let mut e = Entry::new(Kind::Ssh);
+    (e.host, e.port) = ("127.0.0.1".into(), port);
+    let (_input, r) = connect_by(&rt, port, &local.path().join("known_hosts.json"), src.router(&e));
+
+    let size = 100 << 20;
+    let data: Vec<u8> = (0..size as u32).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 13) as u8).collect();
+    let (from, back) = (local.path().join("gros.bin"), local.path().join("retour.bin"));
+    std::fs::write(&from, &data).unwrap();
+    for cut in [false, true] {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(!cut));
+        let cutter = {
+            let (net, stop) = (net.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    net.cut();
+                }
+            })
+        };
+        let start = std::time::Instant::now();
+        rt.block_on(r.upload(&from, "/gros.bin", &Progress::default())).unwrap();
+        let up = start.elapsed();
+        rt.block_on(r.download("/gros.bin", &back, &Progress::default())).unwrap();
+        let down = start.elapsed() - up;
+        stop.store(true, Ordering::Relaxed);
+        cutter.join().unwrap();
+        assert!(std::fs::read(served.path().join("gros.bin")).unwrap() == data);
+        assert!(std::fs::read(&back).unwrap() == data);
+        let rate = |d: Duration| 100.0 / d.as_secs_f64();
+        println!("coupures {cut} : envoi {:.0} Mo/s, réception {:.0} Mo/s", rate(up), rate(down));
+    }
 }
